@@ -1,4 +1,4 @@
-"""Run all three real PyFlink jobs with the API credentials in the environment.
+"""Run all four real PyFlink jobs with the API credentials in the environment.
 
 Each case uses a small input to control API usage. No credentials are written to disk.
 """
@@ -36,6 +36,15 @@ def main():
             {"id": "live-c2", "session_id": "alice", "text": "我的名字是什么？"},
         ],
         "triage": [{"id": "live-s1", "text": "我的订单需要退款，订单号 A123。"}],
+        "diagnosis": [
+            {
+                "id": "live-p1",
+                "service": "payment",
+                "timestamp_ms": 1796263210000,
+                "requests": 200,
+                "errors": 30,
+            }
+        ],
     }
     for job, events in cases.items():
         events.append({"id": "invalid-input", "text": ""})
@@ -67,6 +76,9 @@ def main():
             assert "小明" in answer, answer
         if job == "triage":
             assert good[0]["result"]["category"] == "billing", good
+        if job == "diagnosis":
+            assert good[0]["result"]["diagnosis"]["evidence"], good
+            assert good[0]["result"]["tool_calls"], good
         print(f"PASS {job}: sink1={len(good)} sink2={len(bad)}", flush=True)
     print(f"Live results: {destination}")
 

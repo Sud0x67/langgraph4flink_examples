@@ -1,13 +1,15 @@
-# 在 PyFlink 上运行 LangGraph 的示例
+# 在 PyFlink 上运行 LangGraph 与 LangChain 的示例
 
 [English](README.en.md) | 简体中文
 
-三个在 PyFlink Python 算子中运行 LangGraph 的示例：字符串翻译、多轮会话和工单处理。
+四个在 PyFlink Python 算子中运行现有 AI 框架的示例：LangGraph 字符串翻译、多轮会话、
+工单处理，以及使用 LangChain `create_agent` 自主调用工具的实时异常告警诊断。
+Flink 负责流处理与托管状态，Agent 的模型、工具与编排复用现有框架；不依赖 Flink Agents。
 
 ```mermaid
 flowchart LR
     A[文件 Source] --> B[解析输入与 key_by]
-    B --> C[KeyedProcessFunction 中执行 LangGraph]
+    B --> C[KeyedProcessFunction 中执行 LangGraph / LangChain]
     C -->|成功| D[sink1]
     C -->|失败或人工处理| E[Side Output → sink2]
 ```
@@ -18,7 +20,8 @@ flowchart LR
 ## 快速开始
 
 需要 [uv](https://docs.astral.sh/uv/) 和可用的 Java 环境。本项目使用 Python 3.11，
-固定 PyFlink 2.2.1、LangGraph 1.2.25，完整依赖见 [pyproject.toml](pyproject.toml) 和 [uv.lock](uv.lock)。
+固定 PyFlink 2.2.1、LangGraph 1.2.25、LangChain 1.5.2 和 langchain-openai 1.8.5，
+完整依赖见 [pyproject.toml](pyproject.toml) 和 [uv.lock](uv.lock)。
 本地验证使用 Java 21；首次安装会下载 Flink JVM 依赖。
 
 ```bash
@@ -41,6 +44,7 @@ OPENAI_MODEL=你的模型
 uv run lg4flink translation
 uv run lg4flink chat
 uv run lg4flink triage
+uv run lg4flink diagnosis
 ```
 
 也可以通过各自的示例文件启动：
@@ -49,18 +53,20 @@ uv run lg4flink triage
 uv run python jobs/01_translation.py
 uv run python jobs/02_chat.py
 uv run python jobs/03_ticket_triage.py
+uv run python jobs/04_alert_diagnosis.py
 ```
 
 默认读取 `data/<作业名>.jsonl`，结果写入 `output/<作业名>/<run_id>/`。
 运行时会打印 `run_id` 和实际输出路径。文件读完后作业退出，执行模式为 STREAMING，开启 Flink checkpoint。
 
-## 三个示例
+## 四个示例
 
 | 作业 | Flink key | LangGraph 流程 | sink1 | sink2 |
 | --- | --- | --- | --- | --- |
 | `translation` | 事件 `id` | 翻译、结构校验、有限重试 | 翻译成功 | 模型调用失败、拒绝、空译文、输出结构错误、无效输入 |
 | `chat` | `session_id` | 读取会话历史、生成回答、更新历史 | 回答成功 | 模型调用失败、无效输入 |
 | `triage` | 工单 `id` | 分类、条件路由、知识库查询、生成回复 | 账单或技术问题的回复 | 其他类别转人工、模型调用失败、无效输入 |
+| `diagnosis` | 窗口按 `service`；Agent 按告警 `id` | `create_agent` 自主选择工具、多步诊断 | 有工具证据的诊断 | 信息不足、模型失败、无效或迟到指标 |
 
 翻译结果必须通过 Pydantic 校验，且 `success=true`、译文非空才进入 sink1。
 这代表模型声明和结构校验通过，不包含独立的翻译质量评分。
@@ -69,14 +75,95 @@ uv run python jobs/03_ticket_triage.py
 工单示例的 `lookup_tool` 节点读取 [graphs.py](src/lg4flink/graphs.py) 中的本地知识库，
 可在节点中接入 HTTP、数据库等外部服务。
 
-每份默认数据都包含一条空输入；工单数据还包含一条需要人工处理的问题。
-模型正常响应时，预期输出如下：
+前三份默认数据都包含一条空输入；工单数据还包含一条需要人工处理的问题。
+告警数据含一条无效指标和一个缺少日志的服务。模型正常响应并遵循证据要求时，预期输出如下
+（真实模型的工具选择与诊断结果可能不同）：
 
 | 作业 | sink1 条数 | sink2 条数 |
 | --- | ---: | ---: |
 | translation | 3 | 1 |
 | chat | 4 | 1 |
 | triage | 2 | 2 |
+| diagnosis | 2 | 2 |
+
+## 实时异常告警诊断：LangChain + Flink
+
+```mermaid
+flowchart LR
+    A[JSONL 指标流] --> B[校验 / 分配事件时间与 watermark]
+    B --> C[按 service 做滚动窗口聚合]
+    C --> D{请求量与错误率达到阈值?}
+    D -->|是| E[LangChain create_agent]
+    E <--> F[发布记录 / 错误日志 / 排障手册工具]
+    E --> G[诊断与实际工具轨迹 → sink1]
+    E --> H[信息不足或模型失败 → sink2]
+    B --> I[无效或迟到指标 → sink2]
+```
+
+```bash
+uv run lg4flink diagnosis --parallelism 2
+# 等价的独立作业入口
+uv run python jobs/04_alert_diagnosis.py --window-seconds 60 \
+  --error-rate-threshold 0.1 --min-requests 100
+```
+
+模型及 OpenAI 兼容 endpoint 必须支持 **tool calling**，包括 `ToolStrategy` 使用的结构化结果工具。
+本示例不要求 provider 原生 JSON Schema 输出。沿用同一份 `.env`。
+
+输入是指标计数增量，每条只计入其 `timestamp_ms` 所属的一个窗口；不是累计计数器：
+
+```json
+{"id":"p1","service":"payment","timestamp_ms":1796263210000,"requests":100,"errors":20}
+```
+
+默认按事件时间做 60 秒滚动窗口，允许 2 秒乱序。窗口关闭后，只有总请求量至少 100、
+`sum(errors) / sum(requests) >= 0.1` 的窗口触发 Agent，正常窗口不输出，也不调用模型。
+同一服务、同一窗口生成一个稳定告警 ID：`service:window_start_ms:window_end_ms`。
+原始指标没有按 `id` 去重；上游应提供不重复的增量，重复样本会再次计入统计。
+
+工具位于 [diagnosis_tools.py](src/lg4flink/diagnosis_tools.py)，使用只读的本地模拟数据：
+
+| 工具 | 功能 |
+| --- | --- |
+| `query_error_logs` | 查询当前服务、当前告警窗口内的错误日志 |
+| `get_recent_deployments` | 查询当前服务从窗口开始前一小时到窗口结束的发布记录 |
+| `search_runbook` | 根据 Agent 提供的关键词检索排障手册 |
+
+前两个工具通过 LangChain `ToolRuntime` 获取当前告警上下文，模型无需自行填写服务和时间范围。
+工具调用顺序由模型根据观察结果决定，没有手写“查日志 → 查发布 → 查手册”的固定边。
+例如 payment 的连接池超时可以引出发布配置调查，search 的上游超时可以引出依赖服务排查。
+默认 catalog 指标正常，不触发诊断；inventory 没有日志，应转人工。
+模拟证据对应 **2026-12-03 02:00–02:01 UTC（北京时间 10:00–10:01）**；
+使用其他服务或时间的数据时，应同时替换工具数据，或接入实际日志、发布与知识库服务。
+
+输出 `result` 包含 `alert`、结构化 `diagnosis` 和 `tool_calls`。
+每条工具轨迹记录调用 ID、名称、参数、返回内容与状态；`attempts` 记录实际模型调用次数，包含重试。
+诊断必须引用真实工具结果中的证据 ID，且至少包含一条本窗口日志；
+无证据、引用不存在的 ID 或 `needs_human=true` 时进入 sink2。
+证据 ID 校验不代表根因已被独立验证，诊断仍是模型给出的可能原因。
+模型最多完成 8 轮调用，每轮最多 `--max-attempts` 次尝试；超限、API 失败和无效结果进入 sink2。
+
+[diagnosis.py](src/lg4flink/diagnosis.py) 的 `build_diagnosis_agent(model, checkpointer=None)`
+可脱离 Flink 使用：向 `agent.invoke()` 传入包含告警 JSON 的 user message、
+`context={"alert": alert}` 和 `config={"recursion_limit": 64}` 即可。
+Flink 内直接将现有 `FlinkStateSaver` 或官方 `PostgresSaver` 传给 `create_agent`，
+复用原有算子的 thread ID、恢复游标、去重、TTL 和双 sink，没有新增另一套 Agent 状态后端。
+Agent 按告警 ID 隔离，每次调查清空消息上下文；窗口聚合状态由 Flink 自身管理。
+
+持续读取新增文件时：
+
+```bash
+mkdir -p /tmp/diagnosis-inbox
+uv run lg4flink diagnosis --input /tmp/diagnosis-inbox \
+  --monitor-interval-ms 1000 --run-id diagnosis-demo \
+  --checkpoint-dir /tmp/diagnosis-checkpoints
+```
+
+在目录外写好文件再原子移动进去。持续模式下，watermark 需要后续更大事件时间的指标推进，
+超过窗口末尾才输出结果；停止输入不会按墙钟自动关闭最后一个事件时间窗口。
+闲置分区 5 秒后不再阻塞其他活跃分区，但所有分区闲置也不会自动推进时间。
+有界读取会在输入结束时关闭剩余窗口。迟于已关闭窗口的样本进入 sink2，错误为 `late_metric`，
+不重新触发告警。恢复时还应保持窗口、watermark 和阈值参数一致。
 
 ## 输入与输出
 
@@ -172,8 +259,13 @@ uv run lg4flink --help
 | `--monitor-interval-ms` | `0` | 大于 0 时持续发现新增文件；0 为有界读取 |
 | `--state-ttl-seconds` | `86400` | 状态保留时间；0 关闭过期清理 |
 | `--restore` | 未设置 | 已完成的 checkpoint/savepoint URI |
+| `--window-seconds` | `60` | diagnosis 事件时间窗口长度 |
+| `--watermark-delay-ms` | `2000` | diagnosis 最大乱序时间 |
+| `--error-rate-threshold` | `0.1` | diagnosis 错误率触发阈值，范围 (0, 1] |
+| `--min-requests` | `100` | diagnosis 窗口最少请求数 |
 
-重试由 LangGraph 的重试边控制，SDK 自身重试关闭。工单分类和回复生成分别计算尝试次数。
+前三个示例的重试由 LangGraph 的重试边控制，diagnosis 使用 LangChain `ModelRetryMiddleware`；
+SDK 自身重试关闭。工单分类和回复生成分别计算尝试次数。
 输入与模型错误进入 sink2；状态存储、配置等基础设施错误会传播给 Flink，触发其失败处理。
 
 ## 状态存储
@@ -299,8 +391,10 @@ uv run --env-file .env --extra postgres pytest -m postgres -q
 
 测试覆盖分流与重试、会话隔离、pending writes、中断恢复、子图 namespace、分支版本隔离、
 状态读写次数、真实 Flink checkpoint 恢复、并行度调整和闲置 key 清理。
+告警测试另覆盖自主工具循环、独立 Agent 运行、消息状态序列化与恢复、调用上限、
+加权错误率、真实 Flink 未完成窗口恢复及迟到指标分流。
 
-真实 API 冒烟脚本会读取 `.env`，依次启动三个实际 PyFlink 作业并产生模型调用费用：
+真实 API 冒烟脚本会读取 `.env`，依次启动四个实际 PyFlink 作业并产生模型调用费用：
 
 ```bash
 uv run python scripts/smoke_live.py
@@ -309,13 +403,16 @@ uv run python scripts/smoke_live.py
 ## 代码结构
 
 ```text
-jobs/                       三个独立作业入口
+jobs/                       四个独立作业入口
 data/                       默认 JSONL 输入
 src/lg4flink/
   config.py                 .env 加载
   runner.py                 CLI、文件 source 和双 sink
   operator.py               KeyedProcessFunction 与 saver 生命周期
   graphs.py                 三个 LangGraph 工作流
+  alerts.py                 指标校验、事件时间窗口与异常触发
+  diagnosis.py              LangChain create_agent 与薄适配层
+  diagnosis_tools.py        只读诊断工具与本地模拟证据
   llm.py                    OpenAI 兼容调用与输出校验
   flink_state_saver.py       Flink 托管状态 checkpointer
   state_io.py               算子线程上的直接状态访问与读取缓存

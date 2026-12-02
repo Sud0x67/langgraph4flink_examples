@@ -5,25 +5,35 @@ from threading import Thread
 import pytest
 
 from lg4flink.llm import Answer, Classification, Translation
-from tests.fakes import FakeModel
+from tests.fakes import FakeModel, diagnosis_message
 
 
 @pytest.fixture
 def openai_env(monkeypatch):
     """Let real Flink workers use the real OpenAI SDK against a test-only HTTP server."""
+    requests = []
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            instruction = request["messages"][0]["content"].split()[0]
-            task, schema = {
-                "Translate": ("translate", Translation),
-                "Answer": ("chat", Answer),
-                "Classify": ("classify", Classification),
-                "Draft": ("resolve", Answer),
-            }[instruction]
-            data = json.loads(request["messages"][1]["content"])
-            output = FakeModel().generate(task, data, schema)
+            requests.append(request)
+            if any(t["function"]["name"] == "Diagnosis" for t in request.get("tools", [])):
+                from langchain_core.messages import convert_to_openai_messages
+
+                message = convert_to_openai_messages(diagnosis_message(request["messages"]))
+                finish_reason = "tool_calls"
+            else:
+                instruction = request["messages"][0]["content"].split()[0]
+                task, schema = {
+                    "Translate": ("translate", Translation),
+                    "Answer": ("chat", Answer),
+                    "Classify": ("classify", Classification),
+                    "Draft": ("resolve", Answer),
+                }[instruction]
+                data = json.loads(request["messages"][1]["content"])
+                output = FakeModel().generate(task, data, schema)
+                message = {"role": "assistant", "content": output.model_dump_json()}
+                finish_reason = "stop"
             body = json.dumps(
                 {
                     "id": "test-completion",
@@ -33,8 +43,8 @@ def openai_env(monkeypatch):
                     "choices": [
                         {
                             "index": 0,
-                            "finish_reason": "stop",
-                            "message": {"role": "assistant", "content": output.model_dump_json()},
+                            "finish_reason": finish_reason,
+                            "message": message,
                         }
                     ],
                 }
@@ -55,7 +65,7 @@ def openai_env(monkeypatch):
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            yield
+            yield requests
         finally:
             server.shutdown()
             thread.join(timeout=5)

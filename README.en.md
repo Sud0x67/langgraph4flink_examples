@@ -1,14 +1,17 @@
-# Examples for Using LangGraph on PyFlink
+# Examples for Using LangGraph and LangChain on PyFlink
 
 English | [简体中文](README.md)
 
-Three examples that run LangGraph inside a PyFlink Python operator:
-translation, conversational memory, and support ticket triage.
+Four examples running existing AI frameworks inside PyFlink Python operators:
+LangGraph translation, conversational memory, and support ticket triage,
+plus real-time alert diagnosis with autonomous LangChain `create_agent` tool calls.
+Flink handles streaming and managed state; existing frameworks handle agents.
+These examples do not depend on Flink Agents.
 
 ```mermaid
 flowchart LR
     A[File Source] --> B[Parse input and key_by]
-    B --> C[LangGraph in KeyedProcessFunction]
+    B --> C[LangGraph / LangChain in KeyedProcessFunction]
     C -->|Success| D[sink1]
     C -->|Failure or manual review| E[Side Output → sink2]
 ```
@@ -21,7 +24,8 @@ MiniCluster and Python workers bundled with PyFlink.
 ## Quick start
 
 Install [uv](https://docs.astral.sh/uv/) and a Java runtime. This project uses
-Python 3.11, PyFlink 2.2.1, and LangGraph 1.2.25. See
+Python 3.11, PyFlink 2.2.1, LangGraph 1.2.25, LangChain 1.5.2, and
+langchain-openai 1.8.5. See
 [pyproject.toml](pyproject.toml) and [uv.lock](uv.lock) for dependencies.
 Local validation used Java 21. The first installation downloads the Flink
 JVM dependencies.
@@ -47,6 +51,7 @@ Existing environment variables take precedence.
 uv run lg4flink translation
 uv run lg4flink chat
 uv run lg4flink triage
+uv run lg4flink diagnosis
 ```
 
 Each example also has a standalone entry point:
@@ -55,6 +60,7 @@ Each example also has a standalone entry point:
 uv run python jobs/01_translation.py
 uv run python jobs/02_chat.py
 uv run python jobs/03_ticket_triage.py
+uv run python jobs/04_alert_diagnosis.py
 ```
 
 By default, jobs read `data/<job>.jsonl` and write to
@@ -69,6 +75,7 @@ the bounded file input is exhausted.
 | `translation` | `id` | Translate, validate, retry | Translation | Errors |
 | `chat` | `session_id` | Read history, answer, update | Answer | Errors |
 | `triage` | `id` | Classify, look up, respond | Response | Review or errors |
+| `diagnosis` | Window: `service`; agent: alert `id` | Autonomous `create_agent` tool loop | Grounded diagnosis | Review, errors, invalid/late metrics |
 
 Translation results must pass Pydantic validation, report `success=true`,
 and contain a nonempty translation to reach sink1. Failures include model
@@ -83,15 +90,97 @@ in [graphs.py](src/lg4flink/graphs.py). Nodes can also call external HTTP
 services or databases. Billing and technical tickets receive responses;
 other categories go to manual review in sink2.
 
-Every sample dataset includes an empty input. The ticket dataset also has
-one request requiring manual review. With successful model responses,
-expected output counts are:
+The first three datasets include an empty input. The ticket dataset also has
+one request requiring manual review. Diagnosis includes an invalid metric and
+a service without logs. With successful responses following the evidence rules,
+expected counts are below; real models may choose different tools or conclusions.
 
 | Job | sink1 records | sink2 records |
 | --- | ---: | ---: |
 | translation | 3 | 1 |
 | chat | 4 | 1 |
 | triage | 2 | 2 |
+| diagnosis | 2 | 2 |
+
+## Real-time alert diagnosis: LangChain + Flink
+
+```text
+Metric stream → validate + event timestamps/watermarks → per-service tumbling window
+  → request count/error rate threshold → create_agent ↔ read-only diagnostic tools
+  → diagnosis + actual tool trace (sink1), or review/errors (sink2)
+```
+
+```bash
+uv run lg4flink diagnosis --parallelism 2
+uv run python jobs/04_alert_diagnosis.py --window-seconds 60 \
+  --error-rate-threshold 0.1 --min-requests 100
+```
+
+Use the existing `.env`. The model and OpenAI-compatible endpoint must support
+**tool calling**, including the structured response tool used by `ToolStrategy`.
+Provider-native JSON Schema output is not required.
+
+Each metric is an incremental count, not a cumulative counter:
+
+```json
+{"id":"p1","service":"payment","timestamp_ms":1796263210000,"requests":100,"errors":20}
+```
+
+Defaults are 60-second event-time tumbling windows and a 2-second out-of-order
+bound. Only windows with at least 100 requests and
+`sum(errors) / sum(requests) >= 0.1` invoke the agent. Healthy windows produce
+no output or model calls. Each service/window produces one stable alert ID:
+`service:window_start_ms:window_end_ms`. Raw metrics are not deduplicated by ID;
+upstream must supply unique increments, or repeated samples count again.
+
+Read-only tools in [diagnosis_tools.py](src/lg4flink/diagnosis_tools.py) use local fixtures:
+
+| Tool | Purpose |
+| --- | --- |
+| `query_error_logs` | Logs for the current service and exact alert window |
+| `get_recent_deployments` | Service deployments from one hour before window start through window end |
+| `search_runbook` | Keyword search using a query chosen by the model |
+
+The first two tools obtain service/time bounds from LangChain `ToolRuntime`.
+The model chooses tool order based on observations; no fixed lookup edges are
+implemented. Payment connection pool errors can lead to deployment investigation;
+search upstream timeouts can lead to dependency troubleshooting. Catalog is healthy
+and does not invoke the agent. Inventory has no logs and should go to review.
+Fixtures cover **2026-12-03 02:00–02:01 UTC**. For other times or services,
+replace fixtures or connect real log, deployment, and knowledge services.
+
+`result` contains `alert`, structured `diagnosis`, and `tool_calls` with call ID,
+name, arguments, observations, and status. `attempts` counts actual model requests,
+including retries. Evidence must reference IDs returned by tools and include a
+log from this window. Missing or invented evidence and `needs_human=true` go to
+sink2. ID validation does not independently establish the root cause.
+The agent permits eight model turns, each with at most `--max-attempts` attempts.
+Call limits, API errors, and invalid output also go to sink2.
+
+`build_diagnosis_agent(model, checkpointer=None)` in
+[diagnosis.py](src/lg4flink/diagnosis.py) also works outside Flink. Invoke it with
+a user message containing the alert JSON, `context={"alert": alert}`, and
+`config={"recursion_limit": 64}`. Inside Flink, `create_agent` directly uses the
+existing `FlinkStateSaver` or official `PostgresSaver`. The operator retains its
+thread IDs, recovery cursor, deduplication, TTL, and sinks. Each alert has a separate
+agent key; each investigation starts with fresh messages. Flink manages window state.
+
+To continuously consume new files:
+
+```bash
+mkdir -p /tmp/diagnosis-inbox
+uv run lg4flink diagnosis --input /tmp/diagnosis-inbox \
+  --monitor-interval-ms 1000 --run-id diagnosis-demo \
+  --checkpoint-dir /tmp/diagnosis-checkpoints
+```
+
+Write files outside the directory and move them in atomically. In continuous mode,
+later event timestamps must advance the watermark past the window end; wall-clock
+time alone does not close the final window. A partition becomes idle after five
+seconds so it cannot block active partitions. All-idle inputs do not advance time.
+Bounded input closes remaining windows at EOF. Samples for already closed windows
+go to sink2 as `late_metric` and do not trigger another alert. Keep window,
+watermark, and threshold settings unchanged when restoring.
 
 ## Input and output
 
@@ -197,8 +286,13 @@ uv run lg4flink --help
 | `--monitor-interval-ms` | `0` | Watch for new files when greater than 0 |
 | `--state-ttl-seconds` | `86400` | State retention; 0 disables expiration |
 | `--restore` | Unset | Completed checkpoint/savepoint URI |
+| `--window-seconds` | `60` | Diagnosis event-time window size |
+| `--watermark-delay-ms` | `2000` | Diagnosis out-of-order bound |
+| `--error-rate-threshold` | `0.1` | Diagnosis error rate threshold, (0, 1] |
+| `--min-requests` | `100` | Diagnosis minimum requests per window |
 
-Retries follow LangGraph edges; SDK retries are disabled. Ticket
+The first three jobs retry through LangGraph edges; diagnosis uses LangChain
+`ModelRetryMiddleware`. SDK retries are disabled. Ticket
 classification and response generation count attempts separately.
 Input and model failures go to sink2. Infrastructure failures, including
 state storage and configuration errors, propagate to Flink's failure
@@ -359,8 +453,11 @@ uv run --env-file .env --extra postgres pytest -m postgres -q
 Coverage includes routing, retries, session isolation, pending writes,
 interrupt/resume, subgraph namespaces, branch version isolation, state I/O
 counts, real Flink checkpoint recovery, rescaling, and idle key cleanup.
+Diagnosis also covers autonomous tools, standalone agent execution, message-state
+serialization/restoration, call limits, weighted error rates, partial-window
+recovery in real Flink, and late metric routing.
 
-The live smoke script reads `.env`, starts all three real PyFlink jobs,
+The live smoke script reads `.env`, starts all four real PyFlink jobs,
 and makes billable model calls:
 
 ```bash
@@ -377,6 +474,9 @@ src/lg4flink/
   runner.py                 CLI, file source, and two sinks
   operator.py               KeyedProcessFunction and saver lifecycle
   graphs.py                 Three LangGraph workflows
+  alerts.py                 Metric validation, event-time windows, anomaly triggering
+  diagnosis.py              LangChain create_agent and thin operator adapter
+  diagnosis_tools.py        Read-only tools and local fixture evidence
   llm.py                    OpenAI-compatible calls and output validation
   flink_state_saver.py       Flink managed-state checkpointer
   state_io.py               Direct operator-thread state I/O and read caching

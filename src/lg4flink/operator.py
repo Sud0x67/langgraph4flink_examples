@@ -20,6 +20,10 @@ ROOT_CHECKPOINT = "00000000-0000-6000-8000-000000000000"
 
 def parse_record(line: str, job: str) -> str:
     """Convert even invalid input to a keyed record so it can reach sink2."""
+    if job == "diagnosis":
+        from lg4flink.alerts import parse_metric
+
+        return parse_metric(line)
     generated_id = hashlib.sha256(line.encode("utf-8")).hexdigest()[:24]
     try:
         if line.lstrip().startswith(("{", "[")):
@@ -91,7 +95,12 @@ class LangGraphOperator(KeyedProcessFunction):
                     MapStateDescriptor("completed-events-v1", Types.STRING(), Types.STRING())
                 )
             )
-            self.client = ModelClient()
+            if self.job == "diagnosis":
+                from lg4flink.diagnosis import DiagnosisClient
+
+                self.client = DiagnosisClient()
+            else:
+                self.client = ModelClient()
             self.resources.callback(self.client.close)
             if self.backend == "flink":
                 states = {
@@ -134,6 +143,8 @@ class LangGraphOperator(KeyedProcessFunction):
         output = {"id": event["id"], "job": self.job, "text": event["text"]}
         if "session_id" in event:
             output["session_id"] = event["session_id"]
+        if self.job == "diagnosis" and "service" in event:
+            output["service"] = event["service"]
         if event.get("input_error"):
             yield (
                 FAILURES,

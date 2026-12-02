@@ -1,4 +1,4 @@
-"""Three actual StateGraphs, compiled inside a PyFlink KeyedProcessFunction."""
+"""LangGraph workflows and a LangChain agent, built inside a PyFlink operator."""
 
 from __future__ import annotations
 
@@ -46,6 +46,10 @@ def graph_input(event: dict) -> WorkflowState:
 def build_graph(
     job: str, client: ModelClient, saver, max_attempts: int = 2, history_turns: int = 10
 ):
+    if job == "diagnosis":
+        from lg4flink.diagnosis import DiagnosisWorkflow
+
+        return DiagnosisWorkflow(client.model, saver, max_attempts)
     builder = StateGraph(WorkflowState)
 
     def failed(state):

@@ -5,10 +5,12 @@ build-backend = "hatchling.build"
 [project]
 name = "langgraph4flink-examples"
 version = "0.1.0"
-description = "Runnable LangGraph operators on PyFlink with managed and external checkpoint stores"
+description = "Runnable LangGraph and LangChain agents on PyFlink with managed and external state"
 requires-python = ">=3.11,<3.12"
 dependencies = [
   "apache-flink==2.2.1",
+  "langchain==1.5.2",
+  "langchain-openai==1.8.5",
   "langgraph==1.2.25",
   "langgraph-checkpoint==4.3.2",
   "openai==3.62.2",

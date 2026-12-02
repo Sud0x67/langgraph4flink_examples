@@ -24,8 +24,8 @@ from lg4flink.operator import FAILURES, LangGraphOperator, parse_record, record_
 
 def main(argv=None):
     load_environment()
-    parser = argparse.ArgumentParser(description="Run a real PyFlink + LangGraph job")
-    parser.add_argument("job", choices=["translation", "chat", "triage"])
+    parser = argparse.ArgumentParser(description="Run a real PyFlink + LangGraph/LangChain job")
+    parser.add_argument("job", choices=["translation", "chat", "triage", "diagnosis"])
     parser.add_argument(
         "--input", help="Shared file/directory URI; defaults to bundled data/<job>.jsonl"
     )
@@ -56,6 +56,10 @@ def main(argv=None):
         help="Inactive key/event retention; 0 disables TTL",
     )
     parser.add_argument("--restore", help="Checkpoint/savepoint URI to restore")
+    parser.add_argument("--window-seconds", type=int, default=60, help="Diagnosis event-time window")
+    parser.add_argument("--watermark-delay-ms", type=int, default=2000, help="Metric out-of-order bound")
+    parser.add_argument("--error-rate-threshold", type=float, default=0.1, help="Diagnosis error rate")
+    parser.add_argument("--min-requests", type=int, default=100, help="Minimum requests per window")
     args = parser.parse_args(argv)
     if args.restore and not args.run_id:
         parser.error("--restore requires the original --run-id")
@@ -66,8 +70,12 @@ def main(argv=None):
         or args.checkpoint_interval_ms < 1
         or args.state_ttl_seconds < 0
         or args.monitor_interval_ms < 0
+        or args.window_seconds < 1
+        or args.watermark_delay_ms < 0
+        or not 0 < args.error_rate_threshold <= 1
+        or args.min_requests < 1
     ):
-        parser.error("parallelism/interval must be positive, attempts 1..10 and TTL nonnegative")
+        parser.error("Invalid parallelism/interval/TTL, attempts (1..10), or diagnosis thresholds")
     if not os.getenv("OPENAI_API_KEY"):
         parser.error("Set OPENAI_API_KEY in the worker environment")
     if args.checkpointer == "postgres" and not os.getenv("POSTGRES_URI"):
@@ -112,6 +120,18 @@ def main(argv=None):
         .name("parse-input")
         .uid("parse-input-v1")
     )
+    rejected_metrics = None
+    if args.job == "diagnosis":
+        from lg4flink.alerts import aggregate_alerts
+
+        records, rejected_metrics = aggregate_alerts(
+            records,
+            FAILURES,
+            args.window_seconds,
+            args.watermark_delay_ms,
+            args.error_rate_threshold,
+            args.min_requests,
+        )
     result = (
         records.key_by(lambda record: record_key(record, args.job), key_type=Types.STRING())
         .process(
@@ -144,7 +164,10 @@ def main(argv=None):
         stream.sink_to(writer).name(name).uid(f"{name}-v1")
 
     sink(result, "sink1")
-    sink(result.get_side_output(FAILURES), "sink2")
+    failures = result.get_side_output(FAILURES)
+    if rejected_metrics is not None:
+        failures = failures.union(rejected_metrics)
+    sink(failures, "sink2")
     print(f"job={args.job} run_id={args.run_id} output={uri(output_uri)}", flush=True)
     env.execute(f"langgraph-{args.job}")
 
