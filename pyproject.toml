@@ -1,0 +1,36 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "langgraph4flink-examples"
+version = "0.1.0"
+description = "Runnable LangGraph operators on PyFlink with managed and external checkpoint stores"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+  "apache-flink==2.2.1",
+  "langgraph==1.2.25",
+  "langgraph-checkpoint==4.3.2",
+  "openai==3.62.2",
+  "python-dotenv==1.2.4",
+]
+
+[project.optional-dependencies]
+postgres = ["langgraph-checkpoint-postgres==3.2.1", "psycopg[binary]>=3.2,<4"]
+
+[dependency-groups]
+dev = ["pytest>=8,<10", "ruff>=0.14,<1"]
+
+[project.scripts]
+lg4flink = "lg4flink.runner:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/lg4flink"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["integration: real Flink JVM integration", "postgres: requires POSTGRES_URI"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"

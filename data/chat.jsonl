@@ -1,0 +1,5 @@
+{"id":"c1","session_id":"alice","text":"你好，我叫小明。"}
+{"id":"c2","session_id":"bob","text":"你好，我叫小红。"}
+{"id":"c3","session_id":"alice","text":"我的名字是什么？"}
+{"id":"c4","session_id":"bob","text":"我的名字是什么？"}
+{"id":"c5","session_id":"alice","text":""}
