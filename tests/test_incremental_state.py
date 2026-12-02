@@ -84,7 +84,6 @@ def test_pending_write_idempotency_order_and_namespaces_survive_restore():
             saver.put_writes(saved, [("value", "second")], "task-b", "a")
             saver.put_writes(saved, [("__error__", "old")], "failed")
             saver.put_writes(saved, [("__error__", "new")], "failed")
-        saver.flush()
         restored, _ = make_saver(snapshot=storage.snapshot())
         try:
             for ns in ("", "child"):
@@ -109,7 +108,6 @@ def test_lazy_state_reads_from_parallel_nodes_are_serviced_on_operator_thread():
         {"source": "input", "step": -1},
         {"value": 1},
     )
-    saver.flush()
     saver.bind("a")
     storage.clear_counts()
     try:
@@ -162,7 +160,6 @@ def test_clear_key_discards_all_tables_and_allows_a_fresh_thread():
             {"source": "loop", "step": 1},
             {"value": 1},
         )
-        saver.flush()
         saver.clear_key()
         assert storage.identity.value() is None
         assert all(not state.data for state in storage.maps.values())
@@ -181,7 +178,6 @@ def test_missing_referenced_blob_is_a_failure_not_silent_context_loss():
             {"source": "loop", "step": 1},
             {"value": 1},
         )
-        saver.flush()
         storage.maps["blobs"].data.clear()
         saver.bind("a")
         with pytest.raises(RuntimeError, match="missing channel blob"):

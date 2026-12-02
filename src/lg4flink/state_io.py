@@ -1,4 +1,4 @@
-"""Marshal lazy state reads onto the operator thread; stage writes until record completion."""
+"""Marshal state reads and writes onto the operator thread, with record-local read caches."""
 
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import copy_context
@@ -48,7 +48,7 @@ class StateIO:
 
 
 class StateTable:
-    """A record-local read cache and write set over one managed MapState."""
+    """A read cache over MapState; mutations synchronously run on its owner thread."""
 
     def __init__(self, state, io: StateIO):
         self.state = state
@@ -57,34 +57,21 @@ class StateTable:
 
     def reset(self):
         self.cache = {}
-        self.dirty = {}
-        self.cleared = False
 
     def get(self, key):
         if key not in self.cache:
-            raw = None if self.cleared else self.io.call(lambda: self.state.get(key))
+            raw = self.io.call(lambda: self.state.get(key))
             self.cache[key] = bytes(raw) if raw is not None else None
         return self.cache[key]
 
     def put(self, key, value):
+        self.io.call(lambda: self.state.put(key, value))
         self.cache[key] = value
-        self.dirty[key] = value
 
     def keys(self):
-        keys = set() if self.cleared else set(self.io.call(lambda: list(self.state.keys())))
-        keys.update(self.dirty)
-        return keys
+        # Consume the backend iterator on its owner thread as well.
+        return set(self.io.call(lambda: list(self.state.keys())))
 
     def clear(self):
-        self.reset()
-        self.cleared = True
-
-    def flush(self):
-        self.io.assert_owner()
-        if self.cleared:
-            self.state.clear()
-        # Individual puts use PyFlink's internal write cache. Its 2.2.1 process
-        # worker put_all implementation expects pairs despite the public dict API.
-        for key, value in self.dirty.items():
-            self.state.put(key, value)
+        self.io.call(self.state.clear)
         self.reset()

@@ -197,8 +197,10 @@ ValueState 保存 thread 身份、恢复游标和 key 过期时间。数据使�
 版本号包含递增计数和 UUID 后缀，防止不同执行分支覆盖相同版本的 blob。
 
 [state_io.py](src/lg4flink/state_io.py) 处理线程边界：图在专用线程同步执行，
-状态读取请求由算子线程完成，图结束后只写回本次新增或修改的条目。
-读取缓存和变更集合只保留到当前记录结束，LangGraph 后台线程直接接触的是暂存数据。
+状态读取、写入和清理由 `StateIO` 交给算子线程执行。
+写入调用返回前，数据已交给 Flink state API，不等待整条记录结束。
+`StateTable` 保留当前记录的读取缓存，成功写入后更新缓存，成功清理后使缓存失效。
+图执行结束或失败时释放读取缓存，下一条记录重新绑定当前业务 key。
 
 默认按整个 key 的闲置时间清理状态，使用 Flink processing-time timer，持续处理新事件会续期，
 去重命中不续期。去重条目另外使用从完成写入起计算的 Flink state TTL。
@@ -233,8 +235,13 @@ docker compose stop postgres
 
 ### 一致性与边界
 
-当前示例同步、逐记录调用 `graph.invoke()`。Flink backend 中，图内每个 superstep 的写入先进入暂存区，
-整条记录结束后交给托管状态；进程中途退出时，会从最近完成的 Flink checkpoint 重放记录。
+当前示例同步、逐记录调用 `graph.invoke()`。Flink backend 的 checkpoint 和 pending writes
+在 saver 调用期间直接写入 MapState。PyFlink 内部仍可能缓存状态更新，bundle 结束时提交，
+Flink 在 checkpoint 前会先结束当前 Python bundle。本项目设置 `bundle.size=1`。
+
+`put()` 返回或 `durability="sync"` 都不代表一次 Flink checkpoint 已完成。
+进程中途退出时，仍从最近完成的 Flink checkpoint 重放记录，LLM 请求可能再次执行；
+直接写入 MapState 不提供每个 LangGraph superstep 的独立持久化保证。
 Flink 文件输出和托管状态参与 checkpoint，LLM HTTP 请求及外部服务写入不保证 exactly-once，
 有副作用的工具应按事件 ID 实现业务幂等。
 
@@ -311,7 +318,7 @@ src/lg4flink/
   graphs.py                 三个 LangGraph 工作流
   llm.py                    OpenAI 兼容调用与输出校验
   flink_state_saver.py       Flink 托管状态 checkpointer
-  state_io.py               算子线程状态访问与本次记录的变更暂存
+  state_io.py               算子线程上的直接状态访问与读取缓存
 scripts/                    PostgreSQL 初始化和真实 API 冒烟验证
 tests/                      单元测试与 PyFlink 集成测试
 ```

@@ -1,4 +1,4 @@
-"""Flink managed-state saver with versioned records, lazy reads and dirty-only flushes."""
+"""Flink managed-state saver with versioned records, cached reads and direct state writes."""
 
 from __future__ import annotations
 
@@ -32,10 +32,10 @@ def _key(*parts: Any) -> str:
 class FlinkStateSaver(BaseCheckpointSaver[str]):
     """One thread per Flink key; namespaces and channel versions are separate rows.
 
-    Call bind() before each input and run() around graph execution. run() pumps
-    lazy state requests on the operator thread and flushes the per-record write
-    set after LangGraph has joined its workers. Normal execution never scans
-    historical checkpoints. list() scans checkpoint keys only when requested.
+    Call bind() before each input and run() around graph execution. State reads
+    and mutations are serviced on the operator thread; mutations reach the
+    PyFlink state API before returning. run() discards read caches when graph
+    execution ends. Only explicit list() queries scan historical checkpoint keys.
     """
 
     def __init__(self, states: dict, identity_state) -> None:
@@ -58,25 +58,20 @@ class FlinkStateSaver(BaseCheckpointSaver[str]):
         if stored is None:
             for table in self.tables.values():
                 table.clear()
+            self.identity_state.update(thread_id)
 
     def run(self, operation):
         try:
             return self.io.run(operation)
         finally:
-            self.flush()
-
-    def flush(self):
-        self.io.assert_owner()
-        for table in self.tables.values():
-            table.flush()
-        self.identity_state.update(self._thread_id)
+            for table in self.tables.values():
+                table.reset()
 
     def clear_key(self):
         """Expire a whole key on its operator thread, retaining no dangling blobs."""
         self.io.assert_owner()
         for table in self.tables.values():
             table.clear()
-            table.flush()
         self.identity_state.clear()
         self._thread_id = None
 

@@ -232,9 +232,12 @@ different execution branches.
 
 [state_io.py](src/lg4flink/state_io.py) handles thread boundaries. The graph
 runs synchronously on a dedicated thread while the operator thread
-services state reads. At graph completion, only new or modified entries
-are written back. Read caches and write sets last for the current record;
-LangGraph background threads interact with staged data.
+services state reads, writes, and clears through `StateIO`. Each mutation
+reaches the Flink state API before returning, without waiting for the
+record to finish. `StateTable` retains a record-local read cache, updates
+it after successful writes, and invalidates it after successful clears.
+Read caches are released when graph execution succeeds or fails; the next
+record binds its business key again.
 
 By default, processing-time timers expire an entire idle key. Processing a
 new event refreshes the deadline; deduplication hits do not. Deduplication
@@ -278,9 +281,16 @@ automatically delete historical records in PostgreSQL.
 ### Consistency and limits
 
 These examples call `graph.invoke()` synchronously for each record. With
-the Flink backend, superstep writes are staged until the record finishes,
-then written to managed state. If the process exits mid-record, recovery
-replays input from the latest completed Flink checkpoint.
+the Flink backend, checkpoints and pending writes are written directly to
+MapState during saver calls. PyFlink may still buffer state updates and
+commits them when a Python bundle finishes. Flink finishes the current
+bundle before checkpointing. This project sets `bundle.size=1`.
+
+A returned `put()` call or `durability="sync"` does not mean a Flink
+checkpoint has completed. Recovery still replays records from the latest
+completed Flink checkpoint, so model requests may run again. Direct
+MapState writes do not provide independent durability for each LangGraph
+superstep.
 
 File output and managed state participate in Flink checkpointing. LLM
 HTTP requests and external service writes do not have an exactly-once
@@ -369,7 +379,7 @@ src/lg4flink/
   graphs.py                 Three LangGraph workflows
   llm.py                    OpenAI-compatible calls and output validation
   flink_state_saver.py       Flink managed-state checkpointer
-  state_io.py               Operator-thread state I/O and staged changes
+  state_io.py               Direct operator-thread state I/O and read caching
 scripts/                    PostgreSQL setup and live API smoke validation
 tests/                      Unit and PyFlink integration tests
 ```
