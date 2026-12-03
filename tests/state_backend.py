@@ -3,7 +3,7 @@
 from copy import deepcopy
 from threading import get_ident
 
-from lg4flink.flink_state_saver import TABLES, FlinkStateSaver
+from lg_flink_state_saver import FlinkStateSaver
 
 
 class MemoryState:
@@ -11,11 +11,6 @@ class MemoryState:
         self.data = deepcopy(snapshot) if snapshot is not None else {"maps": {}, "values": {}}
         self.owner = get_ident()
         self.current_key = "a"
-        self.reads = []
-        self.writes = []
-        self.scans = []
-        self.maps = {name: MemoryMap(self, name) for name in TABLES}
-        self.identity = MemoryValue(self, "identity")
 
     def check(self):
         assert get_ident() == self.owner, "off-thread state access"
@@ -24,10 +19,11 @@ class MemoryState:
         self.check()
         return deepcopy(self.data)
 
-    def clear_counts(self):
-        self.reads.clear()
-        self.writes.clear()
-        self.scans.clear()
+    def get_map_state(self, descriptor):
+        return MemoryMap(self, descriptor.get_name())
+
+    def get_state(self, descriptor):
+        return MemoryValue(self, descriptor.get_name())
 
 
 class MemoryMap:
@@ -44,18 +40,18 @@ class MemoryMap:
         )
 
     def get(self, key):
-        self.backend.reads.append((self.name, key))
         return self.data.get(key)
 
     def put(self, key, value):
-        self.backend.writes.append((self.name, key, len(value)))
         self.data[key] = value
 
     def keys(self):
-        self.backend.scans.append(self.name)
         for key in list(self.data):
             self.backend.check()
             yield key
+
+    def remove(self, key):
+        self.data.pop(key, None)
 
     def clear(self):
         self.data.clear()
@@ -83,7 +79,7 @@ class MemoryValue:
 def make_saver(thread="a", snapshot=None):
     storage = MemoryState(snapshot)
     storage.current_key = thread
-    saver = FlinkStateSaver(storage.maps, storage.identity)
+    saver = FlinkStateSaver.from_runtime_context(storage)
     saver.bind(thread)
     return saver, storage
 
@@ -92,8 +88,14 @@ class ManagedGraph:
     def __init__(self, graph, saver, storage=None):
         self.graph, self.saver, self.storage = graph, saver, storage
 
-    def invoke(self, *args, **kwargs):
-        return self.saver.run(lambda: self.graph.invoke(*args, **kwargs))
+    def invoke(self, value, config, **kwargs):
+        return self.saver.invoke(
+            self.graph,
+            value,
+            thread_id=config["configurable"]["thread_id"],
+            config=config,
+            **kwargs,
+        )
 
     def __getattr__(self, name):
         return getattr(self.graph, name)

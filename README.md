@@ -15,12 +15,14 @@ flowchart LR
 ```
 
 模型调用使用 OpenAI Chat Completions 协议。LangGraph checkpointer 默认使用 Flink 托管状态，
+通过 [lg-flink-state-saver](https://pypi.org/project/lg-flink-state-saver/) 实现，
 也支持官方 PostgreSQL `PostgresSaver`。本地运行会启动 PyFlink 自带的 MiniCluster 和 Python worker。
 
 ## 快速开始
 
 需要 [uv](https://docs.astral.sh/uv/) 和可用的 Java 环境。本项目使用 Python 3.11，
-固定 PyFlink 2.2.1、LangGraph 1.2.25、LangChain 1.5.2 和 langchain-openai 1.8.5，
+固定 lg-flink-state-saver 0.1.0、PyFlink 2.2.1、LangGraph 1.2.25、LangChain 1.5.2
+和 langchain-openai 1.8.5，
 完整依赖见 [pyproject.toml](pyproject.toml) 和 [uv.lock](uv.lock)。
 本地验证使用 Java 21；首次安装会下载 Flink JVM 依赖。
 
@@ -28,6 +30,14 @@ flowchart LR
 uv python install 3.11
 uv sync
 ```
+
+也可以在 Python 3.11 虚拟环境中通过 pip 安装项目及其依赖：
+
+```bash
+pip install -e .
+```
+
+`uv sync` 和上述命令都会安装 PyPI 包 `lg-flink-state-saver`，无需单独安装。
 
 首次运行时，将 [.env.example](.env.example) 复制为项目根目录的 `.env`，自行填写配置。
 已有 `.env` 时直接编辑该文件。
@@ -66,7 +76,7 @@ uv run python jobs/04_alert_diagnosis.py
 | `translation` | 事件 `id` | 翻译、结构校验、有限重试 | 翻译成功 | 模型调用失败、拒绝、空译文、输出结构错误、无效输入 |
 | `chat` | `session_id` | 读取会话历史、生成回答、更新历史 | 回答成功 | 模型调用失败、无效输入 |
 | `triage` | 工单 `id` | 分类、条件路由、知识库查询、生成回复 | 账单或技术问题的回复 | 其他类别转人工、模型调用失败、无效输入 |
-| `diagnosis` | 窗口按 `service`；Agent 按告警 `id` | `create_agent` 自主选择工具、多步诊断 | 有工具证据的诊断 | 信息不足、模型失败、无效或迟到指标 |
+| `diagnosis` | 服务 / 告警 ID | Agent 工具诊断 | 有证据的诊断 | 人工处理或错误 |
 
 翻译结果必须通过 Pydantic 校验，且 `success=true`、译文非空才进入 sink1。
 这代表模型声明和结构校验通过，不包含独立的翻译质量评分。
@@ -146,8 +156,8 @@ uv run python jobs/04_alert_diagnosis.py --window-seconds 60 \
 [diagnosis.py](src/lg4flink/diagnosis.py) 的 `build_diagnosis_agent(model, checkpointer=None)`
 可脱离 Flink 使用：向 `agent.invoke()` 传入包含告警 JSON 的 user message、
 `context={"alert": alert}` 和 `config={"recursion_limit": 64}` 即可。
-Flink 内直接将现有 `FlinkStateSaver` 或官方 `PostgresSaver` 传给 `create_agent`，
-复用原有算子的 thread ID、恢复游标、去重、TTL 和双 sink，没有新增另一套 Agent 状态后端。
+Flink 内直接将包提供的 `FlinkStateSaver` 或官方 `PostgresSaver` 传给 `create_agent`，
+复用算子的 thread ID、去重、TTL 和双 sink；PostgreSQL backend 另使用 Flink 恢复游标。
 Agent 按告警 ID 隔离，每次调查清空消息上下文；窗口聚合状态由 Flink 自身管理。
 
 持续读取新增文件时：
@@ -272,27 +282,34 @@ SDK 自身重试关闭。工单分类和回复生成分别计算尝试次数。
 
 ### Flink 托管状态
 
-默认实现位于 [flink_state_saver.py](src/lg4flink/flink_state_saver.py)。
-一个 LangGraph thread 对应一个 Flink 业务 key，内部条目按 namespace 区分：
+默认使用 PyPI 包 `lg-flink-state-saver==0.1.0`，本仓库只保留业务算子和工作流。
+[operator.py](src/lg4flink/operator.py) 通过包的公开接口管理 saver：
 
-| MapState | 条目 key | 内容 |
-| --- | --- | --- |
-| `checkpoints` | namespace + checkpoint ID | 结构、简单值、metadata、父节点和 blob 引用 |
-| `blobs` | namespace + channel + version | 复杂 channel 的序列化值 |
-| `writes` | namespace + checkpoint ID + task ID + index | pending writes |
-| `write_index` | namespace + checkpoint ID | pending write 条目的索引 |
-| `heads` | namespace | 最新 checkpoint ID |
+```python
+from lg_flink_state_saver import FlinkStateSaver
 
-ValueState 保存 thread 身份、恢复游标和 key 过期时间。数据使用 LangGraph typed serializer 编码为二进制。
-`put()` 根据 `new_versions` 保存变化的复杂 channel，未变化的版本继续复用；
-`get_tuple()` 只读取目标 checkpoint 引用的数据，显式历史查询 `list()` 才扫描 checkpoint key。
-版本号包含递增计数和 UUID 后缀，防止不同执行分支覆盖相同版本的 blob。
+# open(runtime_context)：创建状态和编译图
+self.saver = FlinkStateSaver.from_runtime_context(runtime_context)
+self.graph = build_graph(self.job, self.client, self.saver, self.max_attempts)
 
-[state_io.py](src/lg4flink/state_io.py) 处理线程边界：图在专用线程同步执行，
-状态读取、写入和清理由 `StateIO` 交给算子线程执行。
-写入调用返回前，数据已交给 Flink state API，不等待整条记录结束。
-`StateTable` 保留当前记录的读取缓存，成功写入后更新缓存，成功清理后使缓存失效。
-图执行结束或失败时释放读取缓存，下一条记录重新绑定当前业务 key。
+# process_element：当前 Flink key 对应唯一 thread_id
+result = self.saver.invoke(self.graph, graph_input(event), thread_id=thread_id)
+
+# close()：释放执行线程
+self.saver.close()
+```
+
+一个 LangGraph thread 对应一个 Flink 业务 key，子图通过 namespace 隔离。
+包负责注册 MapState / ValueState、增量 channel blob、pending writes、线程调度和读取缓存。
+图在工作线程同步执行，状态读写由算子线程处理，写入返回前交给 Flink state API。
+不再需要在示例中维护本地 saver、StateIO 或手动绑定、调度代码。
+
+`saver.invoke()` 使用 `durability="sync"`，成功返回后自动执行 `keep_latest` 清理，
+保留最新可恢复 checkpoint 及其依赖，回收无引用的历史数据；执行抛异常时保留恢复所需记录。
+因此不保留完整图执行历史，不能依赖已删除 checkpoint 做时间旅行或分叉。
+清理会扫描当前 key 的状态条目；这里只限制历史版本，消息列表大小仍由工作流控制。
+Flink backend 的状态与 Flink checkpoint 一起回滚，无需额外恢复游标。
+包的详细 API 和保留规则见 [官方文档](https://github.com/Sud0x67/lg-flink-state-saver)。
 
 默认按整个 key 的闲置时间清理状态，使用 Flink processing-time timer，持续处理新事件会续期，
 去重命中不续期。去重条目另外使用从完成写入起计算的 Flink state TTL。
@@ -337,8 +354,8 @@ Flink 在 checkpoint 前会先结束当前 Python bundle。本项目设置 `bund
 Flink 文件输出和托管状态参与 checkpoint，LLM HTTP 请求及外部服务写入不保证 exactly-once，
 有副作用的工具应按事件 ID 实现业务幂等。
 
-普通处理的读写量取决于当前状态和本次变更量；持续活跃 key 的历史仍会增长。
-普通列表 channel 变化时，会序列化整个新列表。
+自动清理限制历史版本数量，不限制当前状态大小；普通列表 channel 变化时，仍会序列化整个新列表。
+PostgreSQL 的历史记录需要单独管理。
 
 ## 恢复与集群运行
 
@@ -364,7 +381,11 @@ uv run lg4flink chat --run-id chat-prod-001 \
   --parallelism 2
 ```
 
-恢复时保留原 `run-id`、backend、输入输出路径、算子 UID 和兼容的状态 schema。
+本次重构采用包默认的 `lg-flink-v1-*` 状态名称，与旧 Flink backend 的 `langgraph-*-v2` 不兼容。
+旧版本 checkpoint/savepoint 不能直接用本版本恢复；应启动新作业，或先单独完成状态迁移。
+以上恢复说明适用于已使用此包生成的 checkpoint/savepoint。
+
+恢复时保留原 `run-id`、backend、输入输出路径、算子 UID、saver 状态前缀和兼容的状态 schema。
 `--restore` 必须指定实际完成的 checkpoint/savepoint，不会自动选择最新目录。
 短小有界作业可能在首个周期 checkpoint 完成前结束，因此不一定留下可恢复目录。
 
@@ -389,8 +410,9 @@ PostgreSQL 集成测试需要先启动数据库，并通过进程环境提供 `P
 uv run --env-file .env --extra postgres pytest -m postgres -q
 ```
 
-测试覆盖分流与重试、会话隔离、pending writes、中断恢复、子图 namespace、分支版本隔离、
-状态读写次数、真实 Flink checkpoint 恢复、并行度调整和闲置 key 清理。
+测试覆盖分流与重试、会话隔离、包集成后的最新状态保留、pending writes 与中断恢复、
+PostgreSQL 游标回滚、真实 Flink checkpoint 恢复、并行度调整和闲置 key 清理。
+saver 内部的存储和缓存算法测试由 `lg-flink-state-saver` 项目维护。
 告警测试另覆盖自主工具循环、独立 Agent 运行、消息状态序列化与恢复、调用上限、
 加权错误率、真实 Flink 未完成窗口恢复及迟到指标分流。
 
@@ -414,8 +436,6 @@ src/lg4flink/
   diagnosis.py              LangChain create_agent 与薄适配层
   diagnosis_tools.py        只读诊断工具与本地模拟证据
   llm.py                    OpenAI 兼容调用与输出校验
-  flink_state_saver.py       Flink 托管状态 checkpointer
-  state_io.py               算子线程上的直接状态访问与读取缓存
 scripts/                    PostgreSQL 初始化和真实 API 冒烟验证
 tests/                      单元测试与 PyFlink 集成测试
 ```

@@ -621,6 +621,7 @@ dependencies = [
     { name = "langchain-openai" },
     { name = "langgraph" },
     { name = "langgraph-checkpoint" },
+    { name = "lg-flink-state-saver" },
     { name = "openai" },
     { name = "python-dotenv" },
 ]
@@ -645,6 +646,7 @@ requires-dist = [
     { name = "langgraph", specifier = "==1.2.25" },
     { name = "langgraph-checkpoint", specifier = "==4.3.2" },
     { name = "langgraph-checkpoint-postgres", marker = "extra == 'postgres'", specifier = "==3.2.1" },
+    { name = "lg-flink-state-saver", specifier = "==0.1.0" },
     { name = "openai", specifier = "==3.62.2" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'postgres'", specifier = ">=3.2,<4" },
     { name = "python-dotenv", specifier = "==1.2.4" },
@@ -680,6 +682,19 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/f3/99/30522d8e8b814f677d92e6aa74eeab3c9480c1ea116580f47031f29c9d31/langsmith-0.16.5.tar.gz", hash = "sha256:9e982afacd06e88f489b0bfde9cd2ed68b418f9d0b6410d37fd8bfa4139dd3fe", size = 5159354, upload-time = "2026-12-02T13:54:01.403Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/ef/27/a4195c98b2ee2ffebc8d4a6c19bda5b3ed62f565f69557b3005a57cb8924/langsmith-0.16.5-py3-none-any.whl", hash = "sha256:31cd078ee7d579b5efd7f60bbbc9ff60f7baad031b397181b0e763ce552baa7a", size = 1068724, upload-time = "2026-12-02T13:53:59.305Z" },
+]
+
+[[package]]
+name = "lg-flink-state-saver"
+version = "0.1.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "langgraph" },
+    { name = "langgraph-checkpoint" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/44/e6/1885f9e64eea9ffbeedc2a1851b321b5bf625ca4ee7d01655915ffdffe1c/lg_flink_state_saver-0.1.0.tar.gz", hash = "sha256:7ea185aa26da16cdef6ea488a31708406fcf1d27aa654965a9bea0ed8c5a8efd", size = 36453, upload-time = "2026-12-03T16:56:13.184Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/de/18/7bde67008404dda6bf7c70238550f93497597fe0873e0caee4cda01c1263/lg_flink_state_saver-0.1.0-py3-none-any.whl", hash = "sha256:205ec2de75a19c700ed18ac64b65fe3b032737a8c71274411d38a1601a5d41a2", size = 18973, upload-time = "2026-12-03T16:56:11.869Z" },
 ]
 
 [[package]]

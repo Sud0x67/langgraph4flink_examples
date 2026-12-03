@@ -13,6 +13,7 @@ dependencies = [
   "langchain-openai==1.8.5",
   "langgraph==1.2.25",
   "langgraph-checkpoint==4.3.2",
+  "lg-flink-state-saver==0.1.0",
   "openai==3.62.2",
   "python-dotenv==1.2.4",
 ]

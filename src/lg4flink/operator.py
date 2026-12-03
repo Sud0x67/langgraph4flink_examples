@@ -6,11 +6,11 @@ import os
 from contextlib import ExitStack
 
 from langgraph.checkpoint.base import empty_checkpoint
+from lg_flink_state_saver import FlinkStateSaver
 from pyflink.common import Time, Types
 from pyflink.datastream import KeyedProcessFunction, OutputTag
 from pyflink.datastream.state import MapStateDescriptor, StateTtlConfig, ValueStateDescriptor
 
-from lg4flink.flink_state_saver import TABLES, FlinkStateSaver
 from lg4flink.graphs import build_graph, graph_input
 from lg4flink.llm import ModelClient
 
@@ -86,10 +86,6 @@ class LangGraphOperator(KeyedProcessFunction):
                     desc.enable_time_to_live(ttl)
                 return desc
 
-            cursor = ValueStateDescriptor("langgraph-cursor-v2", Types.STRING())
-            self.cursor_state = runtime_context.get_state(
-                cursor if self.backend == "flink" else descriptor(cursor)
-            )
             self.completed = runtime_context.get_map_state(
                 descriptor(
                     MapStateDescriptor("completed-events-v1", Types.STRING(), Types.STRING())
@@ -103,29 +99,18 @@ class LangGraphOperator(KeyedProcessFunction):
                 self.client = ModelClient()
             self.resources.callback(self.client.close)
             if self.backend == "flink":
-                states = {
-                    name: runtime_context.get_map_state(
-                        MapStateDescriptor(
-                            f"langgraph-{name}-v2",
-                            Types.STRING(),
-                            Types.PRIMITIVE_ARRAY(Types.BYTE()),
-                        )
-                    )
-                    for name in TABLES
-                }
-                identity = runtime_context.get_state(
-                    ValueStateDescriptor("langgraph-thread-v2", Types.STRING())
-                )
                 self.expiry_state = runtime_context.get_state(
                     ValueStateDescriptor("langgraph-expiry-v2", Types.LONG())
                 )
-                # Shared immutable blobs must not expire independently of the key.
-                self.saver = FlinkStateSaver(states, identity)
+                self.saver = FlinkStateSaver.from_runtime_context(runtime_context)
                 self.resources.callback(self.saver.close)
             elif self.backend == "postgres":
                 from langgraph.checkpoint.postgres import PostgresSaver
                 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 
+                self.cursor_state = runtime_context.get_state(
+                    descriptor(ValueStateDescriptor("langgraph-cursor-v2", Types.STRING()))
+                )
                 # Run scripts/init_postgres.py once before submission.
                 self.saver = self.resources.enter_context(
                     PostgresSaver.from_conn_string(os.environ["POSTGRES_URI"])
@@ -185,36 +170,14 @@ class LangGraphOperator(KeyedProcessFunction):
             ensure_ascii=False,
             separators=(",", ":"),
         )
-        if self.backend == "flink":
-            self.saver.bind(thread_id)
         base_config = {
             "configurable": {"thread_id": thread_id, "checkpoint_ns": ""},
             "recursion_limit": 4 * self.max_attempts + 16,
         }
-        # Pin invocations to a Flink-managed cursor. After a rollback, Postgres
-        # might contain later checkpoints: do not accidentally read their context.
-        cursor = self.cursor_state.value() or ROOT_CHECKPOINT
-        config = {
-            **base_config,
-            "configurable": {**base_config["configurable"], "checkpoint_id": cursor},
-        }
-
-        def invoke():
-            stored = self.saver.get_tuple(config)
-            if cursor == ROOT_CHECKPOINT and stored is None:
-                root = empty_checkpoint()
-                root["id"] = ROOT_CHECKPOINT
-                self.saver.put(
-                    base_config, root, {"source": "input", "step": -2, "parents": {}}, {}
-                )
-            elif stored is None:
-                raise RuntimeError("LangGraph checkpoint referenced by Flink state is missing")
-            result = self.graph.invoke(graph_input(event), config, durability="sync")
-            latest = self.graph.get_state(base_config).config["configurable"]["checkpoint_id"]
-            return result, latest
-
         if self.backend == "flink":
-            result, latest = self.saver.run(invoke)
+            result = self.saver.invoke(
+                self.graph, graph_input(event), thread_id=thread_id, config=base_config
+            )
             if self.state_ttl_seconds:
                 deadline = (
                     ctx.timer_service().current_processing_time() + self.state_ttl_seconds * 1000
@@ -223,10 +186,9 @@ class LangGraphOperator(KeyedProcessFunction):
                 if expiry is None:
                     ctx.timer_service().register_processing_time_timer(deadline)
         else:
-            result, latest = invoke()
+            result = self._invoke_postgres(event, base_config)
         # Infrastructure/state failures propagate and trigger Flink recovery.
         # Only handled model/input failures are routed to the failure output.
-        self.cursor_state.update(latest)
         self.completed.put(event["id"], fingerprint)
         output.update({k: result.get(k) for k in ("status", "result", "error", "attempts")})
         encoded = json.dumps(output, ensure_ascii=False)
@@ -235,9 +197,27 @@ class LangGraphOperator(KeyedProcessFunction):
         else:
             yield FAILURES, encoded
 
+    def _invoke_postgres(self, event, base_config):
+        # Postgres can be ahead of Flink after recovery; pin reads to its cursor.
+        cursor = self.cursor_state.value() or ROOT_CHECKPOINT
+        config = {
+            **base_config,
+            "configurable": {**base_config["configurable"], "checkpoint_id": cursor},
+        }
+        stored = self.saver.get_tuple(config)
+        if cursor == ROOT_CHECKPOINT and stored is None:
+            root = empty_checkpoint()
+            root["id"] = ROOT_CHECKPOINT
+            self.saver.put(base_config, root, {"source": "input", "step": -2, "parents": {}}, {})
+        elif stored is None:
+            raise RuntimeError("LangGraph checkpoint referenced by Flink state is missing")
+        result = self.graph.invoke(graph_input(event), config, durability="sync")
+        latest = self.graph.get_state(base_config).config["configurable"]["checkpoint_id"]
+        self.cursor_state.update(latest)
+        return result
+
     def _expire_key(self):
         self.saver.clear_key()
-        self.cursor_state.clear()
         self.completed.clear()
         self.expiry_state.clear()
 

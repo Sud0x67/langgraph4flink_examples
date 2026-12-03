@@ -56,9 +56,15 @@ def main(argv=None):
         help="Inactive key/event retention; 0 disables TTL",
     )
     parser.add_argument("--restore", help="Checkpoint/savepoint URI to restore")
-    parser.add_argument("--window-seconds", type=int, default=60, help="Diagnosis event-time window")
-    parser.add_argument("--watermark-delay-ms", type=int, default=2000, help="Metric out-of-order bound")
-    parser.add_argument("--error-rate-threshold", type=float, default=0.1, help="Diagnosis error rate")
+    parser.add_argument(
+        "--window-seconds", type=int, default=60, help="Diagnosis event-time window"
+    )
+    parser.add_argument(
+        "--watermark-delay-ms", type=int, default=2000, help="Metric out-of-order bound"
+    )
+    parser.add_argument(
+        "--error-rate-threshold", type=float, default=0.1, help="Diagnosis error rate"
+    )
     parser.add_argument("--min-requests", type=int, default=100, help="Minimum requests per window")
     args = parser.parse_args(argv)
     if args.restore and not args.run_id:

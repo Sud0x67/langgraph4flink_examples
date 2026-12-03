@@ -17,15 +17,17 @@ flowchart LR
 ```
 
 Model calls use the OpenAI Chat Completions protocol. LangGraph checkpoints
-use Flink managed state by default, with the official PostgreSQL
+use Flink managed state through
+[lg-flink-state-saver](https://pypi.org/project/lg-flink-state-saver/) by default,
+with the official PostgreSQL
 `PostgresSaver` available as an alternative. Local execution starts the
 MiniCluster and Python workers bundled with PyFlink.
 
 ## Quick start
 
 Install [uv](https://docs.astral.sh/uv/) and a Java runtime. This project uses
-Python 3.11, PyFlink 2.2.1, LangGraph 1.2.25, LangChain 1.5.2, and
-langchain-openai 1.8.5. See
+Python 3.11, lg-flink-state-saver 0.1.0, PyFlink 2.2.1, LangGraph 1.2.25,
+LangChain 1.5.2, and langchain-openai 1.8.5. See
 [pyproject.toml](pyproject.toml) and [uv.lock](uv.lock) for dependencies.
 Local validation used Java 21. The first installation downloads the Flink
 JVM dependencies.
@@ -34,6 +36,16 @@ JVM dependencies.
 uv python install 3.11
 uv sync
 ```
+
+Alternatively, install the project and dependencies with pip in a Python 3.11
+virtual environment:
+
+```bash
+pip install -e .
+```
+
+Both `uv sync` and this command install `lg-flink-state-saver` from PyPI;
+no separate installation is needed.
 
 Copy [.env.example](.env.example) to `.env` in the project root and fill in
 your configuration. If `.env` already exists, edit it directly.
@@ -75,7 +87,7 @@ the bounded file input is exhausted.
 | `translation` | `id` | Translate, validate, retry | Translation | Errors |
 | `chat` | `session_id` | Read history, answer, update | Answer | Errors |
 | `triage` | `id` | Classify, look up, respond | Response | Review or errors |
-| `diagnosis` | Window: `service`; agent: alert `id` | Autonomous `create_agent` tool loop | Grounded diagnosis | Review, errors, invalid/late metrics |
+| `diagnosis` | Service / alert ID | Agent tools | Diagnosis | Review / errors |
 
 Translation results must pass Pydantic validation, report `success=true`,
 and contain a nonempty translation to reach sink1. Failures include model
@@ -133,14 +145,16 @@ no output or model calls. Each service/window produces one stable alert ID:
 `service:window_start_ms:window_end_ms`. Raw metrics are not deduplicated by ID;
 upstream must supply unique increments, or repeated samples count again.
 
-Read-only tools in [diagnosis_tools.py](src/lg4flink/diagnosis_tools.py) use local fixtures:
+Read-only tools in [diagnosis_tools.py](src/lg4flink/diagnosis_tools.py)
+use local fixtures:
 
 | Tool | Purpose |
 | --- | --- |
 | `query_error_logs` | Logs for the current service and exact alert window |
-| `get_recent_deployments` | Service deployments from one hour before window start through window end |
+| `get_recent_deployments` | Recent service deployments |
 | `search_runbook` | Keyword search using a query chosen by the model |
 
+Deployment queries cover one hour before the window starts through its end.
 The first two tools obtain service/time bounds from LangChain `ToolRuntime`.
 The model chooses tool order based on observations; no fixed lookup edges are
 implemented. Payment connection pool errors can lead to deployment investigation;
@@ -161,8 +175,9 @@ Call limits, API errors, and invalid output also go to sink2.
 [diagnosis.py](src/lg4flink/diagnosis.py) also works outside Flink. Invoke it with
 a user message containing the alert JSON, `context={"alert": alert}`, and
 `config={"recursion_limit": 64}`. Inside Flink, `create_agent` directly uses the
-existing `FlinkStateSaver` or official `PostgresSaver`. The operator retains its
-thread IDs, recovery cursor, deduplication, TTL, and sinks. Each alert has a separate
+package-provided `FlinkStateSaver` or official `PostgresSaver`. The operator retains
+thread IDs, deduplication, TTL, and sinks; only PostgreSQL needs a Flink recovery
+cursor. Each alert has a separate
 agent key; each investigation starts with fresh messages. Flink manages window state.
 
 To continuously consume new files:
@@ -302,36 +317,42 @@ handling.
 
 ### Flink managed state
 
-The default implementation is
-[flink_state_saver.py](src/lg4flink/flink_state_saver.py).
-Each LangGraph thread corresponds to a Flink business key. Entries within
-that key are separated by namespace:
+The default backend uses the PyPI package `lg-flink-state-saver==0.1.0`.
+This repository retains the business operator and workflows.
+[operator.py](src/lg4flink/operator.py) manages the saver through public APIs:
 
-| MapState | Entry key | Contents |
-| --- | --- | --- |
-| `checkpoints` | Namespace + ID | Structure, simple values, metadata, refs |
-| `blobs` | Namespace + channel + version | Complex channel value |
-| `writes` | Namespace + ID + task + index | Pending write |
-| `write_index` | Namespace + ID | Pending write entry keys |
-| `heads` | Namespace | Latest checkpoint ID |
+```python
+from lg_flink_state_saver import FlinkStateSaver
 
-ValueState holds thread identity, the restore cursor, and key expiration
-time. Entries use LangGraph's typed binary serializer.
+# open(runtime_context): create state and compile the graph
+self.saver = FlinkStateSaver.from_runtime_context(runtime_context)
+self.graph = build_graph(self.job, self.client, self.saver, self.max_attempts)
 
-`put()` uses `new_versions` to store changed complex channels and reuse
-unchanged versions. `get_tuple()` reads only data referenced by the target
-checkpoint. Only explicit history queries through `list()` scan checkpoint
-keys. Version IDs include a counter and UUID suffix to isolate blobs on
-different execution branches.
+# process_element: one thread_id per Flink key
+result = self.saver.invoke(self.graph, graph_input(event), thread_id=thread_id)
 
-[state_io.py](src/lg4flink/state_io.py) handles thread boundaries. The graph
-runs synchronously on a dedicated thread while the operator thread
-services state reads, writes, and clears through `StateIO`. Each mutation
-reaches the Flink state API before returning, without waiting for the
-record to finish. `StateTable` retains a record-local read cache, updates
-it after successful writes, and invalidates it after successful clears.
-Read caches are released when graph execution succeeds or fails; the next
-record binds its business key again.
+# close(): release the execution thread
+self.saver.close()
+```
+
+Each LangGraph thread corresponds to one Flink business key; namespaces isolate
+subgraphs. The package handles MapState / ValueState registration, incremental
+channel blobs, pending writes, thread coordination, and read caching.
+The graph runs synchronously on a worker thread while the operator thread
+services state operations. Mutations reach the Flink state API before returning.
+The examples no longer maintain a local saver, StateIO, or manual binding and
+execution dispatch.
+
+`saver.invoke()` uses `durability="sync"` and automatically prunes with
+`keep_latest` after a successful return. It retains the latest recoverable
+checkpoint and its dependencies, collecting unreferenced history. Execution
+exceptions preserve records needed for recovery. Full execution history is
+not retained; deleted checkpoints cannot be used for time travel or forks.
+Pruning scans state entries for the current key. This bounds historical versions,
+while workflows still control message-list size. The Flink backend rolls back
+with Flink checkpoints and needs no separate recovery cursor.
+See the [package documentation](https://github.com/Sud0x67/lg-flink-state-saver)
+for API and retention details.
 
 By default, processing-time timers expire an entire idle key. Processing a
 new event refreshes the deadline; deduplication hits do not. Deduplication
@@ -390,9 +411,9 @@ File output and managed state participate in Flink checkpointing. LLM
 HTTP requests and external service writes do not have an exactly-once
 guarantee. Use event IDs to make side-effecting tools idempotent.
 
-Normal reads and writes depend on current state and changes in the current
-execution. History still grows for continuously active keys. Updating a
-regular list channel serializes the complete new list.
+Automatic pruning bounds historical versions, not current state size. Updating
+a regular list channel still serializes the complete new list. PostgreSQL
+history requires separate management.
 
 ## Recovery and cluster execution
 
@@ -419,9 +440,15 @@ uv run lg4flink chat --run-id chat-prod-001 \
   --parallelism 2
 ```
 
+This refactor adopts the package's default `lg-flink-v1-*` state names, which
+are incompatible with the old Flink backend's `langgraph-*-v2` layout.
+Do not directly restore an old-version checkpoint/savepoint with this version;
+start a new job or complete a separate state migration first. The recovery
+instructions above apply to checkpoints/savepoints created with this package.
+
 Keep the original run ID, backend, input and output locations, operator
-UIDs, and a compatible state schema. `--restore` requires an actual
-completed checkpoint/savepoint; it does not select the newest one.
+UIDs, saver state prefix, and a compatible state schema. `--restore` requires
+an actual completed checkpoint/savepoint; it does not select the newest one.
 A short bounded job may finish before its first periodic checkpoint and
 therefore leave no recoverable checkpoint directory.
 
@@ -450,9 +477,10 @@ in the process environment. If the test database URI is in `.env`, run:
 uv run --env-file .env --extra postgres pytest -m postgres -q
 ```
 
-Coverage includes routing, retries, session isolation, pending writes,
-interrupt/resume, subgraph namespaces, branch version isolation, state I/O
-counts, real Flink checkpoint recovery, rescaling, and idle key cleanup.
+Coverage includes routing, retries, session isolation, latest-state retention
+through the package, pending writes, interrupt/resume, PostgreSQL cursor rollback,
+real Flink checkpoint recovery, rescaling, and idle key cleanup.
+The `lg-flink-state-saver` project maintains tests for its storage and cache algorithms.
 Diagnosis also covers autonomous tools, standalone agent execution, message-state
 serialization/restoration, call limits, weighted error rates, partial-window
 recovery in real Flink, and late metric routing.
@@ -478,8 +506,6 @@ src/lg4flink/
   diagnosis.py              LangChain create_agent and thin operator adapter
   diagnosis_tools.py        Read-only tools and local fixture evidence
   llm.py                    OpenAI-compatible calls and output validation
-  flink_state_saver.py       Flink managed-state checkpointer
-  state_io.py               Direct operator-thread state I/O and read caching
 scripts/                    PostgreSQL setup and live API smoke validation
 tests/                      Unit and PyFlink integration tests
 ```

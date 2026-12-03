@@ -2,13 +2,14 @@ import json
 from typing import TypedDict
 
 import pytest
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
 from lg4flink.graphs import build_graph, graph_input
-from lg4flink.operator import parse_record, record_key
+from lg4flink.operator import LangGraphOperator, parse_record, record_key
 from tests.fakes import FakeModel
-from tests.state_backend import ManagedGraph, make_saver
+from tests.state_backend import ManagedGraph, MemoryState, MemoryValue, make_saver
 
 
 def setup(job="translation", thread="a", snapshot=None):
@@ -39,8 +40,8 @@ def test_translation_routing_and_retry(simulation, expected):
     assert result["status"] == expected
     assert result["attempts"] == (1 if expected == "success" else 2)
     history = list(saver.list(config))
-    assert len(history) >= 4
-    assert history[0].parent_config
+    assert len(history) == 1
+    assert history[0].checkpoint["channel_values"]["status"] == expected
 
 
 def test_snapshot_restore_and_key_isolation():
@@ -64,43 +65,16 @@ def test_snapshot_restore_and_key_isolation():
 
 
 def test_external_cursor_forks_from_flink_consistent_checkpoint():
-    _, graph, config = setup("chat")
-    graph.invoke(graph_input({"id": "1", "text": "我叫小明。"}), config)
-    committed_cursor = graph.get_state(config).config
-    graph.invoke(graph_input({"id": "2", "text": "我叫未来的人。"}), config)
-    # Emulate a Flink rollback with a database that already contains later steps.
-    result = graph.invoke(graph_input({"id": "3", "text": "我的名字是什么？"}), committed_cursor)
+    operator = LangGraphOperator("chat", "postgres", "test")
+    operator.saver = InMemorySaver()
+    operator.graph = build_graph("chat", FakeModel(), operator.saver)
+    operator.cursor_state = MemoryValue(MemoryState(), "cursor")
+    config = {"configurable": {"thread_id": "a", "checkpoint_ns": ""}}
+    operator._invoke_postgres({"id": "1", "text": "我叫小明。"}, config)
+    # Postgres may contain later writes that are absent from the Flink cursor.
+    operator.graph.invoke(graph_input({"id": "2", "text": "我叫未来的人。"}), config)
+    result = operator._invoke_postgres({"id": "3", "text": "我的名字是什么？"}, config)
     assert result["result"]["answer"] == "你叫小明。"
-
-
-def test_forks_keep_independent_channel_values_after_restore():
-    class State(TypedDict):
-        value: list[str]
-
-    builder = StateGraph(State)
-    builder.add_node("echo", lambda state: {"value": state["value"]})
-    builder.add_edge(START, "echo")
-    builder.add_edge("echo", END)
-    saver, storage = make_saver("a")
-    config = {"configurable": {"thread_id": "a"}}
-    graph = ManagedGraph(builder.compile(checkpointer=saver), saver)
-    try:
-        graph.invoke({"value": ["root"]}, config)
-        root = graph.get_state(config).config
-        graph.invoke({"value": ["branch-a"]}, root)
-        branch_a = graph.get_state(config).config
-        graph.invoke({"value": ["branch-b"]}, root)
-        branch_b = graph.get_state(config).config
-        restored, _ = make_saver("a", storage.snapshot())
-        try:
-            graph = ManagedGraph(builder.compile(checkpointer=restored), restored)
-            assert graph.get_state(root).values["value"] == ["root"]
-            assert graph.get_state(branch_a).values["value"] == ["branch-a"]
-            assert graph.get_state(branch_b).values["value"] == ["branch-b"]
-        finally:
-            restored.close()
-    finally:
-        saver.close()
 
 
 @pytest.mark.parametrize(
@@ -180,8 +154,9 @@ def test_interrupt_resume_namespace_and_metadata():
     assert checkpoints
     assert len(list(restored.list(config, limit=1))) == 1
     assert list(restored.list(config, limit=0)) == []
-    assert next(restored.list(config, before=checkpoints[0].config)).config == checkpoints[1].config
-    restored.delete_thread("a")
+    assert len(checkpoints) == 1
+    restored.clear_key()
+    restored.bind("a")
     assert restored.get_tuple(config) is None
 
 

@@ -71,12 +71,10 @@ def alert(service="payment", start=1796263200000):
 
 
 def invoke(workflow, saver, event):
-    return saver.run(
-        lambda: workflow.invoke(
-            graph_input({"id": event["id"], "text": json.dumps(event)}),
-            {"configurable": {"thread_id": "a"}},
-            durability="sync",
-        )
+    return saver.invoke(
+        workflow,
+        graph_input({"id": event["id"], "text": json.dumps(event)}),
+        thread_id="a",
     )
 
 
