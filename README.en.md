@@ -26,7 +26,7 @@ MiniCluster and Python workers bundled with PyFlink.
 ## Quick start
 
 Install [uv](https://docs.astral.sh/uv/) and a Java runtime. This project uses
-Python 3.11, lg-flink-state-saver 0.1.0, PyFlink 2.2.1, LangGraph 1.2.25,
+Python 3.11, lg-flink-state-saver 0.3.0, PyFlink 2.2.1, LangGraph 1.2.25,
 LangChain 1.5.2, and langchain-openai 1.8.5. See
 [pyproject.toml](pyproject.toml) and [uv.lock](uv.lock) for dependencies.
 Local validation used Java 21. The first installation downloads the Flink
@@ -44,8 +44,15 @@ virtual environment:
 pip install -e .
 ```
 
-Both `uv sync` and this command install `lg-flink-state-saver` from PyPI;
-no separate installation is needed.
+The project pins `lg-flink-state-saver[flink,agent]==0.3.0`;
+both commands install it from PyPI. To upgrade the package separately in an
+existing compatible PyFlink and agent environment:
+
+```bash
+pip install -U 'lg-flink-state-saver[flink,agent]==0.3.0'
+```
+
+When using uv for this project, use `uv sync --locked` for the locked versions.
 
 Copy [.env.example](.env.example) to `.env` in the project root and fill in
 your configuration. If `.env` already exists, edit it directly.
@@ -317,8 +324,15 @@ handling.
 
 ### Flink managed state
 
-The default backend uses the PyPI package `lg-flink-state-saver==0.1.0`.
+The default backend uses the PyPI package `lg-flink-state-saver[flink,agent]==0.3.0`.
 This repository retains the business operator and workflows.
+
+Version `0.3.0` renames `StateIO.call()` to `run_on_operator_thread()` and
+`StateIO.run()` to `run_graph_callback()`. These examples do not call `StateIO`
+directly. Existing calls to `FlinkStateSaver.from_runtime_context()`, `invoke()`,
+`bind()`, `run()`, and `clear_key()` remain valid; no old-name compatibility is
+needed.
+
 [operator.py](src/lg4flink/operator.py) manages the saver through public APIs:
 
 ```python
@@ -440,11 +454,11 @@ uv run lg4flink chat --run-id chat-prod-001 \
   --parallelism 2
 ```
 
-This refactor adopts the package's default `lg-flink-v1-*` state names, which
-are incompatible with the old Flink backend's `langgraph-*-v2` layout.
-Do not directly restore an old-version checkpoint/savepoint with this version;
-start a new job or complete a separate state migration first. The recovery
-instructions above apply to checkpoints/savepoints created with this package.
+The package uses the default `lg-flink-v1-*` state names, which are incompatible
+with the earlier local implementation's `langgraph-*-v2` layout. Do not directly
+restore a checkpoint/savepoint from that local implementation; start a new job
+or complete a separate state migration first. The recovery instructions above
+apply to checkpoints/savepoints created with this package.
 
 Keep the original run ID, backend, input and output locations, operator
 UIDs, saver state prefix, and a compatible state schema. `--restore` requires

@@ -21,7 +21,7 @@ flowchart LR
 ## 快速开始
 
 需要 [uv](https://docs.astral.sh/uv/) 和可用的 Java 环境。本项目使用 Python 3.11，
-固定 lg-flink-state-saver 0.1.0、PyFlink 2.2.1、LangGraph 1.2.25、LangChain 1.5.2
+固定 lg-flink-state-saver 0.3.0、PyFlink 2.2.1、LangGraph 1.2.25、LangChain 1.5.2
 和 langchain-openai 1.8.5，
 完整依赖见 [pyproject.toml](pyproject.toml) 和 [uv.lock](uv.lock)。
 本地验证使用 Java 21；首次安装会下载 Flink JVM 依赖。
@@ -37,7 +37,14 @@ uv sync
 pip install -e .
 ```
 
-`uv sync` 和上述命令都会安装 PyPI 包 `lg-flink-state-saver`，无需单独安装。
+项目依赖已固定 `lg-flink-state-saver[flink,agent]==0.3.0`，`uv sync` 和上述命令会自动安装。
+在已有兼容 PyFlink / Agent 环境中单独升级该包时，可以使用：
+
+```bash
+pip install -U 'lg-flink-state-saver[flink,agent]==0.3.0'
+```
+
+使用 uv 管理本项目时，通过 `uv sync --locked` 安装锁定版本。
 
 首次运行时，将 [.env.example](.env.example) 复制为项目根目录的 `.env`，自行填写配置。
 已有 `.env` 时直接编辑该文件。
@@ -282,7 +289,13 @@ SDK 自身重试关闭。工单分类和回复生成分别计算尝试次数。
 
 ### Flink 托管状态
 
-默认使用 PyPI 包 `lg-flink-state-saver==0.1.0`，本仓库只保留业务算子和工作流。
+默认使用 PyPI 包 `lg-flink-state-saver[flink,agent]==0.3.0`，本仓库只保留业务算子和工作流。
+
+`0.3.0` 将包内 `StateIO.call()` 改名为 `run_on_operator_thread()`，
+将 `StateIO.run()` 改名为 `run_graph_callback()`。
+示例不直接调用 `StateIO`；`FlinkStateSaver.from_runtime_context()`、`invoke()`、
+`bind()`、`run()` 和 `clear_key()` 的现有调用方式仍可使用，无需兼容旧名称。
+
 [operator.py](src/lg4flink/operator.py) 通过包的公开接口管理 saver：
 
 ```python
@@ -381,8 +394,8 @@ uv run lg4flink chat --run-id chat-prod-001 \
   --parallelism 2
 ```
 
-本次重构采用包默认的 `lg-flink-v1-*` 状态名称，与旧 Flink backend 的 `langgraph-*-v2` 不兼容。
-旧版本 checkpoint/savepoint 不能直接用本版本恢复；应启动新作业，或先单独完成状态迁移。
+包使用默认的 `lg-flink-v1-*` 状态名称，与早期本地实现的 `langgraph-*-v2` 不兼容。
+早期本地实现的 checkpoint/savepoint 不能直接恢复；应启动新作业，或先单独完成状态迁移。
 以上恢复说明适用于已使用此包生成的 checkpoint/savepoint。
 
 恢复时保留原 `run-id`、backend、输入输出路径、算子 UID、saver 状态前缀和兼容的状态 schema。
