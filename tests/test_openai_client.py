@@ -6,7 +6,9 @@ import httpx
 import openai
 import pytest
 
-from lg4flink.llm import DEFAULT_BASE_URL, LLMFailure, ModelClient, Translation
+from common.config import DEFAULT_BASE_URL
+from common.llm import LLMFailure, ModelClient
+from jobs.translation import PROMPT, Translation
 
 
 def completion(
@@ -57,7 +59,7 @@ def test_openai_protocol_endpoint_auth_and_structured_result(monkeypatch):
     client = make_client(monkeypatch, handle)
     try:
         result = client.generate(
-            "translate", {"text": "Hello", "target_language": "Chinese"}, Translation
+            PROMPT, {"text": "Hello", "target_language": "Chinese"}, Translation
         )
         assert result.success and result.translation == "你好"
     finally:
@@ -78,7 +80,7 @@ def test_invalid_or_incomplete_responses_reach_failure_contract(monkeypatch, bod
     client = make_client(monkeypatch, lambda request: httpx.Response(200, json=body))
     try:
         with pytest.raises(LLMFailure, match=f"^{error}$"):
-            client.generate("translate", {"text": "Hello"}, Translation)
+            client.generate(PROMPT, {"text": "Hello"}, Translation)
     finally:
         client.close()
 
@@ -93,7 +95,7 @@ def test_provider_error_is_sanitized_and_sdk_does_not_retry(monkeypatch):
     client = make_client(monkeypatch, handle)
     try:
         with pytest.raises(LLMFailure, match="^provider_error_429$"):
-            client.generate("translate", {"text": "Hello"}, Translation)
+            client.generate(PROMPT, {"text": "Hello"}, Translation)
         assert len(attempts) == 1
     finally:
         client.close()

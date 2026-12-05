@@ -1,80 +1,100 @@
-import json
-from typing import TypedDict
+"""Business behavior against all three saver integrations, without a JVM."""
+
+import uuid
 
 import pytest
-from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.graph import END, START, StateGraph
-from langgraph.types import Command, interrupt
 
-from lg4flink.graphs import build_graph, graph_input
-from lg4flink.operator import LangGraphOperator, parse_record, record_key
+from common.checkpointers import Checkpointer
+from jobs import chat, ticket_triage, translation
 from tests.fakes import FakeModel
-from tests.state_backend import ManagedGraph, MemoryState, MemoryValue, make_saver
+from tests.state_backend import MemoryState
 
 
-def setup(job="translation", thread="a", snapshot=None):
-    saver, storage = make_saver(thread, snapshot)
-    return (
-        saver,
-        ManagedGraph(build_graph(job, FakeModel(), saver), saver, storage),
-        {"configurable": {"thread_id": thread}},
-    )
+@pytest.fixture(params=["flink", "memory", pytest.param("postgres", marks=pytest.mark.postgres)])
+def checkpoint(request):
+    storage = MemoryState() if request.param == "flink" else None
+    uri = request.getfixturevalue("postgres_uri") if request.param == "postgres" else ""
+    with Checkpointer(request.param, storage, uri) as cp:
+        yield cp, storage, uuid.uuid4().hex
+
+
+def invoke(checkpoint, graph, value, key="a"):
+    cp, storage, namespace = checkpoint
+    if storage is not None:
+        storage.current_key = key
+    return cp.invoke(graph, value, thread_id=f"{namespace}:{key}")
 
 
 @pytest.mark.parametrize(
-    "simulation,expected",
+    "text,status,attempts",
     [
-        ("", "success"),
-        ("api_error", "failure"),
-        ("refuse", "failure"),
-        ("invalid_output", "failure"),
+        ("Hello, world!", "success", 1),
+        ("api_error", "failure", 2),
+        ("refuse", "failure", 2),
+        ("invalid_output", "failure", 2),
+        ("", "failure", 0),
     ],
 )
-def test_translation_routing_and_retry(simulation, expected):
-    saver, graph, config = setup()
-    result = graph.invoke(
-        graph_input({"id": "t", "text": simulation or "Hello, world!"}),
-        config,
-        durability="sync",
+def test_translation_validation_and_retry(checkpoint, text, status, attempts):
+    graph = translation.build_graph(FakeModel(), checkpoint[0].saver)
+    result = invoke(checkpoint, graph, translation.graph_input({"id": "t", "text": text}))
+    assert result["status"] == status
+    assert result["attempts"] == attempts
+    if status == "success":
+        assert result["translation"] == "你好，世界！"
+    assert (
+        checkpoint[0]
+        .saver.get_tuple({"configurable": {"thread_id": f"{checkpoint[2]}:a"}})
+        .checkpoint["channel_values"]["status"]
+        == status
     )
-    assert result["status"] == expected
-    assert result["attempts"] == (1 if expected == "success" else 2)
-    history = list(saver.list(config))
-    assert len(history) == 1
-    assert history[0].checkpoint["channel_values"]["status"] == expected
 
 
-def test_snapshot_restore_and_key_isolation():
-    saver, graph, config = setup("chat")
-    graph.invoke(graph_input({"id": "1", "text": "我叫小明。"}), config, durability="sync")
-    first = graph.storage.snapshot()
-    # Reuse the operator for a different Flink key.
-    graph.storage.current_key = "b"
-    saver.bind("b")
-    bob = {"configurable": {"thread_id": "b"}}
-    result = graph.invoke(graph_input({"id": "2", "text": "我的名字是什么？"}), bob)
-    assert "小明" not in result["result"]["answer"]
-    # New process, same managed keyed-state checkpoint.
-    restored, graph, config = setup("chat", snapshot=first)
-    result = graph.invoke(graph_input({"id": "3", "text": "我的名字是什么？"}), config)
-    assert result["result"]["answer"] == "你叫小明。"
+def test_chat_isolates_sessions_and_retains_history(checkpoint):
+    graph = chat.build_graph(FakeModel(), checkpoint[0].saver)
+    for key, name in [("alice", "小明"), ("bob", "小红")]:
+        invoke(
+            checkpoint,
+            graph,
+            chat.graph_input({"id": "1", "session_id": key, "text": f"我叫{name}。"}),
+            key,
+        )
+    for key, name in [("alice", "小明"), ("bob", "小红")]:
+        result = invoke(
+            checkpoint,
+            graph,
+            chat.graph_input({"id": "2", "session_id": key, "text": "我的名字是什么？"}),
+            key,
+        )
+        assert result["answer"] == f"你叫{name}。"
+        assert len(result["history"]) == 4
+
+
+def test_failed_chat_turn_does_not_append_history(checkpoint):
+    graph = chat.build_graph(FakeModel(), checkpoint[0].saver)
+    base = {"id": "1", "session_id": "alice", "text": "我叫小明。"}
+    invoke(checkpoint, graph, chat.graph_input(base))
+    for text in ("api_error", ""):
+        failed = invoke(checkpoint, graph, chat.graph_input({**base, "id": "2", "text": text}))
+        assert failed["status"] == "failure"
+        assert failed["answer"] == ""
+        assert len(failed["history"]) == 2
+    result = invoke(
+        checkpoint, graph, chat.graph_input({**base, "id": "3", "text": "我的名字是什么？"})
+    )
+    assert result["answer"] == "你叫小明。"
+
+
+def test_chat_history_is_bounded(checkpoint):
+    graph = chat.build_graph(FakeModel(), checkpoint[0].saver, history_turns=2)
+    for i in range(4):
+        result = invoke(
+            checkpoint,
+            graph,
+            chat.graph_input({"id": str(i), "session_id": "alice", "text": f"message {i}"}),
+        )
     assert len(result["history"]) == 4
-    assert restored.get_tuple(config).checkpoint["channel_values"]["event_id"] == "3"
-    with pytest.raises(ValueError, match="do not match"):
-        restored.bind("different-key")
-
-
-def test_external_cursor_forks_from_flink_consistent_checkpoint():
-    operator = LangGraphOperator("chat", "postgres", "test")
-    operator.saver = InMemorySaver()
-    operator.graph = build_graph("chat", FakeModel(), operator.saver)
-    operator.cursor_state = MemoryValue(MemoryState(), "cursor")
-    config = {"configurable": {"thread_id": "a", "checkpoint_ns": ""}}
-    operator._invoke_postgres({"id": "1", "text": "我叫小明。"}, config)
-    # Postgres may contain later writes that are absent from the Flink cursor.
-    operator.graph.invoke(graph_input({"id": "2", "text": "我叫未来的人。"}), config)
-    result = operator._invoke_postgres({"id": "3", "text": "我的名字是什么？"}, config)
-    assert result["result"]["answer"] == "你叫小明。"
+    assert result["history"][0]["content"] == "message 2"
 
 
 @pytest.mark.parametrize(
@@ -82,89 +102,74 @@ def test_external_cursor_forks_from_flink_consistent_checkpoint():
     [
         ("申请退款", "success", "billing"),
         ("紧急错误 503", "success", "technical"),
-        ("招聘咨询", "failure", "other"),
+        ("招聘咨询", "manual_review", "other"),
+        ("", "failure", None),
     ],
 )
-def test_triage_tool_and_manual_route(text, status, category):
-    _, graph, config = setup("triage")
-    result = graph.invoke(graph_input({"id": "1", "text": text}), config)
+def test_ticket_routes_and_local_knowledge(checkpoint, text, status, category):
+    graph = ticket_triage.build_graph(FakeModel(), checkpoint[0].saver)
+    result = invoke(checkpoint, graph, ticket_triage.graph_input({"id": "s", "text": text}))
     assert result["status"] == status
-    assert result["result"]["category"] == category
+    if category:
+        assert result["classification"]["category"] == category
     if status == "success":
-        assert result["result"]["answer"] == result["knowledge_base"]
+        assert result["answer"] == ticket_triage.KNOWLEDGE_BASE[category]
+    else:
+        assert result["reply_attempts"] == 0
 
 
-def test_pending_writes_survive_failure_and_restore():
-    class State(TypedDict, total=False):
-        a: int
-        b: int
+def test_ticket_retries_each_model_stage_independently(checkpoint):
+    class FlakyModel(FakeModel):
+        def __init__(self):
+            self.seen = []
 
-    calls = {"a": 0, "b": 0}
+        def generate(self, instruction, data, schema):
+            task = instruction.split()[0]
+            self.seen.append(task)
+            if self.seen.count(task) == 1:
+                from common.llm import LLMFailure
 
-    def successful(state):
-        calls["a"] += 1
-        return {"a": 1}
+                raise LLMFailure("transient")
+            return super().generate(instruction, data, schema)
 
-    def flaky(state):
-        calls["b"] += 1
-        if calls["b"] == 1:
-            raise RuntimeError("transient infrastructure failure")
-        return {"b": 2}
-
-    def compile_graph(saver):
-        builder = StateGraph(State)
-        builder.add_node("successful", successful)
-        builder.add_node("flaky", flaky)
-        for node in ("successful", "flaky"):
-            builder.add_edge(START, node)
-            builder.add_edge(node, END)
-        return ManagedGraph(builder.compile(checkpointer=saver), saver)
-
-    saver, storage = make_saver("thread")
-    config = {"configurable": {"thread_id": "thread"}}
-    with pytest.raises(RuntimeError, match="transient"):
-        compile_graph(saver).invoke({}, config, durability="sync")
-    assert saver.get_tuple(config).pending_writes
-    restored, _ = make_saver("thread", storage.snapshot())
-    result = compile_graph(restored).invoke(None, config, durability="sync")
-    assert result == {"a": 1, "b": 2}
-    assert calls == {"a": 1, "b": 2}  # The already successful node is not rerun.
+    graph = ticket_triage.build_graph(FlakyModel(), checkpoint[0].saver)
+    result = invoke(checkpoint, graph, ticket_triage.graph_input({"id": "s", "text": "退款"}))
+    assert result["status"] == "success"
+    assert result["classification_attempts"] == result["reply_attempts"] == 2
 
 
-def test_interrupt_resume_namespace_and_metadata():
-    class State(TypedDict):
-        value: str
-
-    builder = StateGraph(State)
-    builder.add_node("approve", lambda state: {"value": interrupt("approve?")})
-    builder.add_edge(START, "approve")
-    builder.add_edge("approve", END)
-    saver, storage = make_saver("a")
-    config = {
-        "configurable": {"thread_id": "a", "checkpoint_ns": ""},
-        "metadata": {"tenant": "demo"},
-    }
-    ManagedGraph(builder.compile(checkpointer=saver), saver).invoke({"value": "initial"}, config)
-    restored, _ = make_saver("a", storage.snapshot())
-    result = ManagedGraph(builder.compile(checkpointer=restored), restored).invoke(
-        Command(resume="approved"), config
-    )
-    assert result["value"] == "approved"
-    checkpoints = list(restored.list(config, filter={"tenant": "demo"}))
-    assert checkpoints
-    assert len(list(restored.list(config, limit=1))) == 1
-    assert list(restored.list(config, limit=0)) == []
-    assert len(checkpoints) == 1
-    restored.clear_key()
-    restored.bind("a")
-    assert restored.get_tuple(config) is None
+def test_chat_restores_flink_keyed_snapshot():
+    storage = MemoryState()
+    with Checkpointer("flink", storage) as cp:
+        graph = chat.build_graph(FakeModel(), cp.saver)
+        cp.invoke(
+            graph,
+            chat.graph_input({"id": "1", "session_id": "a", "text": "我叫小明。"}),
+            thread_id="a",
+        )
+        snapshot = storage.snapshot()
+    with Checkpointer("flink", MemoryState(snapshot)) as cp:
+        result = cp.invoke(
+            chat.build_graph(FakeModel(), cp.saver),
+            chat.graph_input({"id": "2", "session_id": "a", "text": "我的名字是什么？"}),
+            thread_id="a",
+        )
+        assert result["answer"] == "你叫小明。"
 
 
-def test_parser_and_keys():
-    assert json.loads(parse_record("hello", "translation"))["text"] == "hello"
-    for line in ("{", "[]", '{"text":""}', '{"id":42,"text":"hello"}'):
-        assert json.loads(parse_record(line, "translation"))["input_error"] == "invalid_input"
-    assert json.loads(parse_record("hello", "chat"))["input_error"] == "invalid_input"
-    assert (
-        record_key(parse_record('{"id":"e","session_id":"s","text":"hi"}', "chat"), "chat") == "s"
-    )
+@pytest.mark.postgres
+def test_chat_persists_across_postgres_connections(postgres_uri):
+    thread = uuid.uuid4().hex
+    with Checkpointer("postgres", postgres_uri=postgres_uri) as cp:
+        cp.invoke(
+            chat.build_graph(FakeModel(), cp.saver),
+            chat.graph_input({"id": "1", "session_id": "a", "text": "我叫小明。"}),
+            thread_id=thread,
+        )
+    with Checkpointer("postgres", postgres_uri=postgres_uri) as cp:
+        result = cp.invoke(
+            chat.build_graph(FakeModel(), cp.saver),
+            chat.graph_input({"id": "2", "session_id": "a", "text": "我的名字是什么？"}),
+            thread_id=thread,
+        )
+        assert result["answer"] == "你叫小明。"

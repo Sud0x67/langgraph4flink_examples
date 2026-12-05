@@ -24,11 +24,8 @@ postgres = ["langgraph-checkpoint-postgres==3.2.1", "psycopg[binary]>=3.2,<4"]
 [dependency-groups]
 dev = ["pytest>=8,<10", "ruff>=0.14,<1"]
 
-[project.scripts]
-lg4flink = "lg4flink.runner:main"
-
 [tool.hatch.build.targets.wheel]
-packages = ["src/lg4flink"]
+packages = ["jobs", "common"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

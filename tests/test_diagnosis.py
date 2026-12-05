@@ -9,9 +9,9 @@ from langchain_core.messages import AIMessage, convert_to_openai_messages
 from langchain_core.outputs import ChatGeneration, ChatResult
 from pydantic import Field
 
-from lg4flink.alerts import AlertWindow, MetricAggregate, parse_metric
-from lg4flink.diagnosis import DiagnosisClient, DiagnosisWorkflow, build_diagnosis_agent
-from lg4flink.graphs import graph_input
+from common.llm import ChatModelClient
+from jobs.alert_diagnosis.agent import DiagnosisWorkflow, build_diagnosis_agent
+from jobs.alert_diagnosis.windows import AlertWindow, MetricAggregate, parse_metric
 from tests.fakes import diagnosis_message
 from tests.state_backend import make_saver
 
@@ -73,7 +73,7 @@ def alert(service="payment", start=1796263200000):
 def invoke(workflow, saver, event):
     return saver.invoke(
         workflow,
-        graph_input({"id": event["id"], "text": json.dumps(event)}),
+        event,
         thread_id="a",
     )
 
@@ -93,11 +93,11 @@ def test_agent_selects_tools_from_observations(service, names, status):
         workflow = DiagnosisWorkflow(model, saver, 1)
         result = invoke(workflow, saver, alert(service))
         assert result["status"] == status
-        assert [call["name"] for call in result["result"]["tool_calls"]] == names
+        assert [call["name"] for call in result["tool_calls"]] == names
         assert result["attempts"] == len(names) + 1
         if status == "success":
-            assert all(call["status"] == "success" for call in result["result"]["tool_calls"])
-            assert result["result"]["diagnosis"]["evidence"]
+            assert all(call["status"] == "success" for call in result["tool_calls"])
+            assert result["diagnosis"]["evidence"]
         else:
             assert result["error"] == "manual_review_required"
     finally:
@@ -132,7 +132,7 @@ def test_message_state_restores_and_next_window_has_fresh_context():
         result = invoke(DiagnosisWorkflow(model, restored, 1), restored, alert(start=1796263260000))
         assert result["error"] == "manual_review_required"
         assert len(model.seen[0]) == 2  # System prompt and only the new alert.
-        assert result["result"]["diagnosis"]["evidence"] == []
+        assert result["diagnosis"]["evidence"] == []
     finally:
         restored.close()
 
@@ -183,7 +183,7 @@ def test_retry_counts_each_model_attempt():
 
 def test_langchain_openai_adapter(openai_env):
     saver, _ = make_saver()
-    client = DiagnosisClient()
+    client = ChatModelClient()
     try:
         result = invoke(DiagnosisWorkflow(client.model, saver, 1), saver, alert())
         assert result["status"] == "success"

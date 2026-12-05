@@ -82,20 +82,3 @@ def make_saver(thread="a", snapshot=None):
     saver = FlinkStateSaver.from_runtime_context(storage)
     saver.bind(thread)
     return saver, storage
-
-
-class ManagedGraph:
-    def __init__(self, graph, saver, storage=None):
-        self.graph, self.saver, self.storage = graph, saver, storage
-
-    def invoke(self, value, config, **kwargs):
-        return self.saver.invoke(
-            self.graph,
-            value,
-            thread_id=config["configurable"]["thread_id"],
-            config=config,
-            **kwargs,
-        )
-
-    def __getattr__(self, name):
-        return getattr(self.graph, name)

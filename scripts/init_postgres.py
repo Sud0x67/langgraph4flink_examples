@@ -4,7 +4,7 @@ import os
 
 from langgraph.checkpoint.postgres import PostgresSaver
 
-from lg4flink.config import load_environment
+from common.config import load_environment
 
 if __name__ == "__main__":
     load_environment()

@@ -1,12 +1,10 @@
-"""A standard LangChain agent plus a thin adapter to the existing operator contract."""
+"""Tool-calling investigation agent, independent of the Flink window pipeline."""
 
 from __future__ import annotations
 
 import json
-import os
 from typing import Annotated
 
-import httpx
 import openai
 from langchain.agents import create_agent
 from langchain.agents.middleware import ModelCallLimitMiddleware, ModelRetryMiddleware
@@ -14,14 +12,12 @@ from langchain.agents.middleware.model_call_limit import ModelCallLimitExceededE
 from langchain.agents.structured_output import StructuredOutputError, ToolStrategy
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, ToolMessage
-from langchain_openai import ChatOpenAI
 from langgraph.errors import GraphRecursionError
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from pydantic import Field
 from typing_extensions import TypedDict
 
-from lg4flink.diagnosis_tools import DIAGNOSIS_TOOLS
-from lg4flink.llm import DEFAULT_BASE_URL
+from jobs.alert_diagnosis.tools import DIAGNOSIS_TOOLS
 
 
 class Diagnosis(TypedDict):
@@ -62,29 +58,6 @@ def build_diagnosis_agent(model, checkpointer=None, max_attempts=2):
         checkpointer=checkpointer,
         context_schema=dict,
     )
-
-
-class DiagnosisClient:
-    """Own the synchronous HTTP client within the Python worker lifecycle."""
-
-    def __init__(self):
-        self.http = httpx.Client()
-        try:
-            self.model = ChatOpenAI(
-                model=os.getenv("OPENAI_MODEL") or "glm-5.3",
-                base_url=os.getenv("OPENAI_BASE_URL") or DEFAULT_BASE_URL,
-                timeout=float(os.getenv("LLM_TIMEOUT_SECONDS", "60")),
-                max_tokens=int(os.getenv("LLM_MAX_TOKENS", "4096")),
-                max_retries=0,
-                http_client=self.http,
-                use_responses_api=False,
-            )
-        except Exception:
-            self.http.close()
-            raise
-
-    def close(self):
-        self.http.close()
 
 
 class ModelCalls(BaseCallbackHandler):
@@ -138,7 +111,7 @@ def has_grounded_evidence(report, trace):
 
 
 class DiagnosisWorkflow:
-    """Translate the existing workflow input/output; checkpoint the agent graph directly."""
+    """Checkpoint the actual agent graph and return its report with observed tool calls."""
 
     def __init__(self, model, saver, max_attempts):
         self.agent = build_diagnosis_agent(model, saver, max_attempts)
@@ -146,8 +119,7 @@ class DiagnosisWorkflow:
     def get_state(self, config):
         return self.agent.get_state(config)
 
-    def invoke(self, state, config, **kwargs):
-        alert = json.loads(state["text"])
+    def invoke(self, alert, config, **kwargs):
         counter = ModelCalls()
         error = ""
         try:
@@ -156,7 +128,7 @@ class DiagnosisWorkflow:
                     # Each window is an independent investigation, even if the key is reused.
                     "messages": [
                         RemoveMessage(id=REMOVE_ALL_MESSAGES),
-                        HumanMessage(content=state["text"]),
+                        HumanMessage(content=json.dumps(alert, ensure_ascii=False)),
                     ],
                     "structured_response": None,
                 },
@@ -173,7 +145,7 @@ class DiagnosisWorkflow:
             error = "invalid_model_output"
 
         if error:
-            # Read the current graph head, rather than the pre-invocation recovery cursor.
+            # Inspect the latest partial investigation after a handled model failure.
             latest = {**config, "configurable": dict(config["configurable"])}
             latest["configurable"].pop("checkpoint_id", None)
             result = self.agent.get_state(latest).values
@@ -189,5 +161,7 @@ class DiagnosisWorkflow:
             "status": "failure" if error else "success",
             "error": error,
             "attempts": counter.count,
-            "result": {"alert": alert, "diagnosis": report, "tool_calls": trace},
+            "alert": alert,
+            "diagnosis": report,
+            "tool_calls": trace,
         }

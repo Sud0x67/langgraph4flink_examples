@@ -1,11 +1,26 @@
 import json
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
 import pytest
 
-from lg4flink.llm import Answer, Classification, Translation
+from jobs.chat import Answer
+from jobs.ticket_triage import Classification
+from jobs.translation import Translation
 from tests.fakes import FakeModel, diagnosis_message
+
+
+@pytest.fixture(scope="session")
+def postgres_uri():
+    uri = os.getenv("TEST_POSTGRES_URI")
+    if not uri:
+        pytest.skip("Set TEST_POSTGRES_URI to a disposable PostgreSQL test database")
+    from langgraph.checkpoint.postgres import PostgresSaver
+
+    with PostgresSaver.from_conn_string(uri) as saver:
+        saver.setup()
+    return uri
 
 
 @pytest.fixture
@@ -24,14 +39,14 @@ def openai_env(monkeypatch):
                 finish_reason = "tool_calls"
             else:
                 instruction = request["messages"][0]["content"].split()[0]
-                task, schema = {
-                    "Translate": ("translate", Translation),
-                    "Answer": ("chat", Answer),
-                    "Classify": ("classify", Classification),
-                    "Draft": ("resolve", Answer),
+                schema = {
+                    "Translate": Translation,
+                    "Answer": Answer,
+                    "Classify": Classification,
+                    "Draft": Answer,
                 }[instruction]
                 data = json.loads(request["messages"][1]["content"])
-                output = FakeModel().generate(task, data, schema)
+                output = FakeModel().generate(request["messages"][0]["content"], data, schema)
                 message = {"role": "assistant", "content": output.model_dump_json()}
                 finish_reason = "stop"
             body = json.dumps(

@@ -1,9 +1,0 @@
-{"id":"p1","service":"payment","timestamp_ms":1796263210000,"requests":100,"errors":20}
-{"id":"s1","service":"search","timestamp_ms":1796263210000,"requests":100,"errors":15}
-{"id":"c1","service":"catalog","timestamp_ms":1796263210000,"requests":100,"errors":0}
-{"id":"i1","service":"inventory","timestamp_ms":1796263210000,"requests":100,"errors":20}
-{"id":"p2","service":"payment","timestamp_ms":1796263240000,"requests":100,"errors":10}
-{"id":"s2","service":"search","timestamp_ms":1796263240000,"requests":100,"errors":9}
-{"id":"c2","service":"catalog","timestamp_ms":1796263240000,"requests":100,"errors":1}
-{"id":"i2","service":"inventory","timestamp_ms":1796263240000,"requests":100,"errors":10}
-{"id":"invalid","service":"payment","timestamp_ms":1796263240000,"requests":100,"errors":101}

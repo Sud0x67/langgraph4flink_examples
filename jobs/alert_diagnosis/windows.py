@@ -49,11 +49,9 @@ def metric_failure(record: str, error: str) -> str:
     return json.dumps(
         {
             "id": event["id"],
-            "job": "diagnosis",
             "text": event.get("text", record),
             "service": event.get("service", ""),
             "status": "failure",
-            "result": {},
             "error": error,
             "attempts": 0,
         },
@@ -115,9 +113,7 @@ class AlertWindow(ProcessWindowFunction):
             "error_rate": error_rate,
             "threshold": self.error_rate_threshold,
         }
-        yield json.dumps(
-            {**alert, "text": json.dumps(alert, ensure_ascii=False)}, ensure_ascii=False
-        )
+        yield json.dumps(alert, ensure_ascii=False)
 
 
 def aggregate_alerts(

@@ -1,10 +1,16 @@
 """Deterministic model responses used only by offline tests."""
 
-from lg4flink.llm import LLMFailure
+from common.llm import LLMFailure
 
 
 class FakeModel:
-    def generate(self, task, data, schema):
+    def generate(self, instruction, data, schema):
+        task = {
+            "Translate": "translate",
+            "Answer": "chat",
+            "Classify": "classify",
+            "Draft": "resolve",
+        }[instruction.split()[0]]
         text = data["text"]
         if text == "api_error":
             raise LLMFailure("simulated_api_error")
