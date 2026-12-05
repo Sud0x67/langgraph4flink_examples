@@ -221,14 +221,3 @@ Optional real-model smoke tests use `.env` and consume model credits:
 uv run python -m scripts.smoke_live
 uv run --extra postgres python -m scripts.smoke_live --checkpointer postgres
 ```
-
-## Scope
-
-The old shared CLI, file source/sinks, dual outputs, directory monitoring, generic deduplication,
-TTL, and recovery flags have been removed. The old `lg4flink` command and numbered entry scripts
-are replaced by the module entries above. Old checkpoints are not a migration compatibility target.
-
-Flink mode enables one-second checkpoints, but `print()` is not transactional and model HTTP requests
-are not exactly-once. These demos provide no checkpoint restore entry. PostgreSQL mode no longer
-has the previous Flink-coordinated recovery cursor. Production recovery requires a separate design
-for stable sources, operator UIDs, checkpoint storage, and external-state consistency.

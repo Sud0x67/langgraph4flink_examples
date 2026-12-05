@@ -226,12 +226,3 @@ TEST_POSTGRES_URI='postgresql://langgraph:local-demo-only@localhost:54329/langgr
 uv run python -m scripts.smoke_live
 uv run --extra postgres python -m scripts.smoke_live --checkpointer postgres
 ```
-
-## 简化后的边界
-
-此版本去掉旧的统一 CLI、文件 Source/FileSink、双 sink、目录监听、通用去重、TTL 和恢复参数。
-旧 `lg4flink` 命令及 `jobs/01_*.py` 等入口已替换为上述模块入口；旧 checkpoint 不作为迁移兼容目标。
-
-Flink 模式开启每秒 checkpoint，但 `print()` 不是事务 sink，模型 HTTP 请求也不具备 exactly-once 保证。
-此版本不提供 checkpoint 恢复入口；PostgreSQL 模式也不再提供用于协调 Flink 回滚的外部恢复游标。
-如需生产级恢复，需要另行设计稳定 source、算子 UID、checkpoint 存储和外部状态一致性。
