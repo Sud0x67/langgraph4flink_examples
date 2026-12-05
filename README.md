@@ -1,4 +1,4 @@
-# PyFlink 上的四个独立 AI Demo
+# 跑在 Pyflink 上的 LangGraph/LangChain Demo
 
 [English](README.en.md) | 简体中文
 
